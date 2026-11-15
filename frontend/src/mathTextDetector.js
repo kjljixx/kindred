@@ -195,6 +195,8 @@ function randomNamespace() {
   return String(Math.floor(Math.random() * 1e9));
 }
 
+const commonAbbreviations = /^(?:w\/o|w\/|b\/c|n\/a|n\/b|c\/o|a\/c|t\/f)$/iu;
+
 function confidenceForRange(text, range) {
   const candidate = text.slice(range.start, range.end).trim();
   const normalizedCandidate = candidate.toLowerCase();
@@ -216,6 +218,9 @@ function confidenceForRange(text, range) {
   }
   if (isDerivative) {
     return { confidence: "definite", reason: "derivative" };
+  }
+  if (commonAbbreviations.test(candidate)) {
+    return { confidence: "potential", reason: "common-abbreviation" };
   }
   if (/[=^_+*/<>]/u.test(candidate)) {
     return { confidence: "definite", reason: "math-operator" };

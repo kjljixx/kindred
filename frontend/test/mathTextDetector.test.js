@@ -110,6 +110,21 @@ describe("classifyMath", () => {
     }
   });
 
+  it("marks common abbreviations like W/O and N/A as potential, not definite", () => {
+    for (const text of ["W/O", "w/o", "B/C", "n/b", "C/O", "A/C", "T/F"]) {
+      expect(classifyMath(`Price: ${text}.`).candidates).toEqual([
+        expect.objectContaining({ confidence: "potential", reason: "common-abbreviation" }),
+      ]);
+    }
+    expect(classifyMath("Price: N/A.").candidates).toHaveLength(0);
+    expect(classifyMath("x/y.").candidates).toEqual([
+      expect.objectContaining({ confidence: "definite" }),
+    ]);
+    expect(classifyMath("x = N/A.").candidates).toEqual([
+      expect.objectContaining({ confidence: "definite" }),
+    ]);
+  });
+
   it("marks context-dependent candidates as potential", () => {
     for (const text of [
       "School year 2026-2027.",
