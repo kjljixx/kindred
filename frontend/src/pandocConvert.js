@@ -12,6 +12,7 @@ import {
   DIFF_EXPORT_EMBEDDED_CSS,
   DIFF_PDF_WORD_CSS,
   splitInlineDiffBackgroundsByWord,
+  splitInlineHighlightBackgroundsByWord,
 } from './diffExport.js';
 import {
   getMathExportEmbeddedCss,
@@ -417,6 +418,7 @@ import html2pdf from "html2pdf.js";
 import { DEFAULT_FONT_FAMILY } from "./fontCatalog.js";
 import { escapeHtml } from "./htmlEscape.js";
 import { decodeImages, keepInlineObjectsOffPageBreaks } from "./pdfPagination.js";
+import { collectWordBoxes, addInvisibleTextLayer } from "./pdfTextLayer.js";
 
 export async function htmlToPdfBlob(html, options = {}) {
   const { styledDiff = false } = options;
@@ -425,6 +427,7 @@ export async function htmlToPdfBlob(html, options = {}) {
   container.style.fontFamily = DEFAULT_FONT_FAMILY;
   container.style.color = "#000000";
   if (styledDiff) splitInlineDiffBackgroundsByWord(container);
+  splitInlineHighlightBackgroundsByWord(container);
   const style = document.createElement("style");
   style.textContent = `
     .html2pdf__container mark { color: inherit; }
@@ -443,6 +446,8 @@ export async function htmlToPdfBlob(html, options = {}) {
     },
   };
   await decodeImages(container);
+  let collectedText = null;
+  const [marginTop, marginLeft] = pdfLayout.margin;
   return html2pdf()
     .set(pdfLayout)
     .from(container)
@@ -450,6 +455,17 @@ export async function htmlToPdfBlob(html, options = {}) {
     .then(async function paginateInlineObjects() {
       await decodeImages(this.prop.container);
       keepInlineObjectsOffPageBreaks(this.prop.container, this.prop.pageSize.inner.px.height);
+      collectedText = collectWordBoxes(this.prop.container);
+    })
+    .toPdf()
+    .then(function addSelectableText() {
+      const { pdf, canvas, pageSize } = this.prop;
+      addInvisibleTextLayer(pdf, collectedText, {
+        canvasWidthPx: canvas.width,
+        innerWidthMm: pageSize.inner.width,
+        innerHeightMm: pageSize.inner.height,
+        margin: { top: marginTop, left: marginLeft },
+      });
     })
     .outputPdf("blob");
 }

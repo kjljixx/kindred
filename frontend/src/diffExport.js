@@ -222,6 +222,27 @@ export function serializeDiffEditorHtml(editor) {
   return clone.innerHTML;
 }
 
+function splitBackgroundByWord(el, wordClass) {
+  const background = el.style.background || el.style.backgroundColor || (el.tagName === "MARK" ? "yellow" : "");
+  el.style.removeProperty("background");
+  el.style.removeProperty("background-color");
+  if (el.tagName === "MARK") el.style.background = "none";
+  const textNodes = [];
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) textNodes.push(walker.currentNode);
+  for (const node of textNodes) {
+    const fragment = document.createDocumentFragment();
+    for (const word of node.nodeValue.match(/[^\s\-–—/]+[-–—/]*\s*|[-–—/]+\s*|\s+/g) ?? []) {
+      const span = document.createElement("span");
+      span.className = wordClass;
+      if (background) span.style.background = background;
+      span.textContent = word;
+      fragment.append(span);
+    }
+    node.replaceWith(fragment);
+  }
+}
+
 /**
  * html2canvas paints a wrapped inline element's background as one bounding box
  * spanning every line. Per-word backgrounds (split after hyphens and slashes, where lines can also break) never wrap, so each stays on one line.
@@ -229,24 +250,17 @@ export function serializeDiffEditorHtml(editor) {
  */
 export function splitInlineDiffBackgroundsByWord(root) {
   if (!root) return;
-  root.querySelectorAll("span.diff-ins, span.diff-del").forEach((el) => {
-    const background = el.style.background;
-    el.style.removeProperty("background");
-    const textNodes = [];
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    while (walker.nextNode()) textNodes.push(walker.currentNode);
-    for (const node of textNodes) {
-      const fragment = document.createDocumentFragment();
-      for (const word of node.nodeValue.match(/[^\s\-–—/]+[-–—/]*\s*|[-–—/]+\s*|\s+/g) ?? []) {
-        const span = document.createElement("span");
-        span.className = "diff-word";
-        if (background) span.style.background = background;
-        span.textContent = word;
-        fragment.append(span);
-      }
-      node.replaceWith(fragment);
-    }
-  });
+  root.querySelectorAll("span.diff-ins, span.diff-del").forEach((el) => splitBackgroundByWord(el, "diff-word"));
+}
+
+/** Same per-word split for user highlights and other inline backgrounds outside diffs. */
+export function splitInlineHighlightBackgroundsByWord(root) {
+  if (!root) return;
+  const highlights = [...root.querySelectorAll("mark, span[style*='background']")].filter(
+    (el) => !el.closest(".diff-ins, .diff-del") && !el.matches(".diff-word, .highlight-word"),
+  );
+  console.info(`[pdf] splitting ${highlights.length} highlighted inline backgrounds by word`);
+  highlights.forEach((el) => splitBackgroundByWord(el, "highlight-word"));
 }
 
 export const DIFF_PDF_WORD_CSS = `

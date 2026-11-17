@@ -7,6 +7,7 @@ import {
   inlineDiffExportStyles,
   wrapStyledDiffHtml,
   splitInlineDiffBackgroundsByWord,
+  splitInlineHighlightBackgroundsByWord,
 } from "../src/diffExport.js";
 
 const EDITOR_DIFF_CLASSES = [
@@ -147,5 +148,33 @@ describe("splitInlineDiffBackgroundsByWord", () => {
     splitInlineDiffBackgroundsByWord(root);
     const words = [...root.querySelectorAll(".diff-word")].map((w) => w.textContent);
     expect(words).toEqual(["Monte-", "Carlo ", "well-", "defined/", "easy"]);
+  });
+});
+
+describe("splitInlineHighlightBackgroundsByWord", () => {
+  it("splits a mark with an inline background into per-word backgrounds", () => {
+    const root = document.createElement("div");
+    root.innerHTML = '<p>a <mark style="background-color: rgb(255, 224, 102)">two <b>bold words</b></mark></p>';
+    splitInlineHighlightBackgroundsByWord(root);
+    const mark = root.querySelector("mark");
+    expect(mark.style.background).toMatch(/^none/);
+    const words = [...root.querySelectorAll(".highlight-word")];
+    expect(words.map((w) => w.textContent)).toEqual(["two ", "bold ", "words"]);
+    expect(words.every((w) => w.style.background === "rgb(255, 224, 102)")).toBe(true);
+    expect(root.textContent).toBe("a two bold words");
+  });
+
+  it("gives a plain mark the default yellow background", () => {
+    const root = document.createElement("div");
+    root.innerHTML = "<mark>hi</mark>";
+    splitInlineHighlightBackgroundsByWord(root);
+    expect(root.querySelector(".highlight-word").style.background).toBe("yellow");
+  });
+
+  it("leaves diff spans alone", () => {
+    const root = document.createElement("div");
+    root.innerHTML = '<span class="diff-ins" style="background: red">x</span>';
+    splitInlineHighlightBackgroundsByWord(root);
+    expect(root.querySelector(".highlight-word")).toBeNull();
   });
 });
