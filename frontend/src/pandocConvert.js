@@ -416,6 +416,7 @@ export const EXPORT_FORMATS = [
 import html2pdf from "html2pdf.js";
 import { DEFAULT_FONT_FAMILY } from "./fontCatalog.js";
 import { escapeHtml } from "./htmlEscape.js";
+import { decodeImages, keepInlineObjectsOffPageBreaks } from "./pdfPagination.js";
 
 export async function htmlToPdfBlob(html, options = {}) {
   const { styledDiff = false } = options;
@@ -426,8 +427,8 @@ export async function htmlToPdfBlob(html, options = {}) {
   if (styledDiff) splitInlineDiffBackgroundsByWord(container);
   const style = document.createElement("style");
   style.textContent = `
-    mark { color: inherit; }
-    img { max-width: 100%; height: auto; }
+    .html2pdf__container mark { color: inherit; }
+    .html2pdf__container img { max-width: 100%; max-height: 250mm; height: auto; object-fit: contain; }
     ${styledDiff ? DIFF_EXPORT_EMBEDDED_CSS + DIFF_PDF_WORD_CSS : ""}
     ${htmlHasRenderedMath(html) ? getMathExportEmbeddedCss() : ""}
   `;
@@ -438,10 +439,19 @@ export async function htmlToPdfBlob(html, options = {}) {
     jsPDF: { unit: "mm", format: "a4", orientation: "portrait" },
     pagebreak: {
       mode: ["css", "legacy"],
-      avoid: ["p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "img"],
+      avoid: ["p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "img", ".katex-display"],
     },
   };
-  return html2pdf().set(pdfLayout).from(container).outputPdf("blob");
+  await decodeImages(container);
+  return html2pdf()
+    .set(pdfLayout)
+    .from(container)
+    .toContainer()
+    .then(async function paginateInlineObjects() {
+      await decodeImages(this.prop.container);
+      keepInlineObjectsOffPageBreaks(this.prop.container, this.prop.pageSize.inner.px.height);
+    })
+    .outputPdf("blob");
 }
 
 /**
