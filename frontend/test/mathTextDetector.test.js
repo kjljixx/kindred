@@ -140,3 +140,17 @@ describe("classifyMath", () => {
     }
   });
 });
+
+describe("classifyMath with spaced function limits", () => {
+  it("keeps 'int _(-oo)^(oo)E' as one definite math range", () => {
+    for (const text of ["int _(-oo)^(oo)E", "sum _(n=1)^(oo)1/n^2", "lim _(x->0)sin(x)/x"]) {
+      expect(classifyMath(text).candidates).toEqual([
+        expect.objectContaining({ start: 0, end: text.length, confidence: "definite" }),
+      ]);
+    }
+  });
+
+  it("does not treat a function word followed by prose as math", () => {
+    expect(classifyMath("the int and the sum are 3").candidates).toEqual([]);
+  });
+});

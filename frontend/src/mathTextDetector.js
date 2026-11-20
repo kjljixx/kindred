@@ -124,14 +124,14 @@ function findProtectedPieces(text) {
     }
 
     const remainder = text.slice(index);
-    const functionMatch = remainder.match(/^(\p{L}+)(.)/u);
+    const functionMatch = remainder.match(/^(\p{L}+)(?:[^\S\n]+([_^])|(.))/u);
 
     if (
       functionMatch &&
       mathFunctions.has(functionMatch[1].toLowerCase()) &&
-      mathPunctuation.has(functionMatch[2])
+      (functionMatch[2] || mathPunctuation.has(functionMatch[3]))
     ) {
-      const pieceText = functionMatch[1] + functionMatch[2];
+      const pieceText = functionMatch[0];
       pieces.push({
         start: index,
         end: index + pieceText.length,
