@@ -1873,11 +1873,12 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     syncChatHeader();
     if (chatView === "list") {
       feedbackEl.hidden = true;
-      chatComposer.hidden = true;
       if (chatListEl) {
         chatListEl.hidden = false;
         renderChatList();
       }
+      chatComposer.hidden = !isEmptyChatList();
+      syncChatComposer();
     } else {
       if (chatListEl) chatListEl.hidden = true;
       feedbackEl.hidden = false;
@@ -3684,8 +3685,16 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     return { from: Math.min(fromOff, toOff), to: Math.max(fromOff, toOff) };
   }
 
+  function isEmptyChatList() {
+    return !!activeDraftId && chatView === "list" && !chatRecords.length;
+  }
+
+  function composerVisibleForChatState() {
+    return isEmptyChatList() || (chatView === "thread" && !!activeChatId);
+  }
+
   function canUseComposer() {
-    if (!activeDraftId || chatView !== "thread" || !activeChatId) return false;
+    if (!activeDraftId || !composerVisibleForChatState()) return false;
     if (markdownState === "error") return false;
     if (chatBusy || converting || gitBusy || isViewingHistory()) return false;
     return true;
@@ -3705,12 +3714,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   }
 
   function syncChatComposer() {
-    const show = !!(
-      activeDraftId &&
-      paneMode === "chat" &&
-      chatView === "thread" &&
-      activeChatId
-    );
+    const show = !!(activeDraftId && paneMode === "chat" && composerVisibleForChatState());
     chatComposer.hidden = !show;
     if (!show) {
       chatComposer.classList.remove("is-separated");
@@ -3805,7 +3809,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     if (!chatListEl) return;
     if (!chatRecords.length) {
       chatListEl.innerHTML =
-        `<p class="draft-list-empty">No chats yet. Start a new chat to ask about this draft.</p>`;
+        `<p class="draft-list-empty">No chats yet. Send a message to start one.</p>`;
       return;
     }
     const sorted = chatRecords
@@ -4421,7 +4425,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     return clean.length > 56 ? `${clean.slice(0, 56).trimEnd()}...` : clean;
   }
 
-  async function createChat() {
+  async function createChat({ initialDraft = "" } = {}) {
     if (!activeDraftId) return;
     const now = Date.now();
     const id =
@@ -4439,7 +4443,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     chatRecords = [chat, ...chatRecords];
     activeChatId = id;
     chatView = "thread";
-    composerDraft = "";
+    composerDraft = initialDraft;
     await persistChatsNow();
     syncRightPane({ stickChatBottom: true });
     if (!chatInput.disabled) chatInput.focus();
@@ -5488,6 +5492,11 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
 
   async function sendChat({ retryUserIndex = null, overrideText = null } = {}) {
     if (!canUseComposer()) return;
+    if (isEmptyChatList()) {
+      console.info("kindred: first message with no chats; creating a new chat");
+      await createChat({ initialDraft: chatInput?.value || composerDraft || "" });
+      if (!canUseComposer()) return;
+    }
     const chat = activeChat();
     if (!chat) return;
 
