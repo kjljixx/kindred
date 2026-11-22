@@ -125,7 +125,7 @@ def complete_chat(
     "type": "web_search_preview"
   }]
 
-  response = litellm.responses(**kwargs)
+  response = _responses_streamed_final(kwargs)
   _log_full_response(
     purpose=purpose,
     model=model,
@@ -142,6 +142,22 @@ def complete_chat(
     except Exception:
       _cost_out["cost"] = 0.0
   return _responses_output_text(response)
+
+
+def _responses_streamed_final(kwargs: dict[str, Any]) -> Any:
+  """Run litellm.responses with streaming (required by ChatGPT) and return the completed response."""
+  final_response: Any = None
+  event_count = 0
+  for event in litellm.responses(**kwargs, stream=True):
+    event_count += 1
+    if str(_field(event, "type") or "").lower() == "response.completed":
+      final_response = _field(event, "response")
+  if final_response is None:
+    print(
+      f"[LM WARNING] model={kwargs['model']} stream ended after {event_count} events without response.completed",
+      file=sys.stderr,
+    )
+  return final_response
 
 
 def _response_to_loggable(response: Any) -> Any:
@@ -303,7 +319,7 @@ def reflect_chat(
     "type": "web_search_preview"
   }]
 
-  response = litellm.responses(**kwargs)
+  response = _responses_streamed_final(kwargs)
   _log_full_response(
     purpose=purpose,
     model=model,
