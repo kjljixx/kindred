@@ -12,6 +12,7 @@ const enabledConfig = {
       disableTrailingNode: true,
       preserveInitialTableParagraph: true,
       pasteParagraphsAsListItems: true,
+      splitMultiParagraphListItems: true,
       treatArialAsDefaultFont: true,
     },
   },
@@ -39,7 +40,9 @@ describe("Google Docs compatibility config", () => {
       + "require paragraphs before and after tables, keep tables out of list items, "
       + "delete only text when a selection crosses a table boundary, "
       + "disable automatic trailing paragraphs, preserve the initial paragraph before tables, "
-      + "turn paragraphs pasted into a list item into list items, treat Arial as the default font.",
+      + "turn paragraphs pasted into a list item into list items, "
+      + "split list items that hold several paragraphs into one list item per paragraph, "
+      + "treat Arial as the default font.",
     );
   });
 });

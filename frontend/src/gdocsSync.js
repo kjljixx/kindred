@@ -312,7 +312,7 @@ function mergeAdjacentText(nodes, node) {
 }
 
 /** Hides differences that Google Docs and the pull introduce on their own: edge whitespace encodings, font size units, font fallbacks, the default font. */
-function comparableNode(node) {
+export function comparableNode(node) {
   if (node.type === "text") return { ...node, marks: comparableMarks(node.marks) };
   if (!node.content) return node;
   const content = node.content.map(comparableNode).reduce(mergeAdjacentText, []);
@@ -344,6 +344,23 @@ function blocksMatchWithColorTolerance(actual, expected) {
     actualColors.length === expectedColors.length &&
     actual.replace(CSS_COLOR_PATTERN, "<color>") === expected.replace(CSS_COLOR_PATTERN, "<color>") &&
     actualColors.every((color, index) => colorsWithinTolerance(color, expectedColors[index]));
+}
+
+function googleDocumentContentText(elements = []) {
+  return elements.map((element) => {
+    if (element.paragraph) return (element.paragraph.elements ?? []).map((part) => part.textRun?.content ?? "").join("");
+    if (!element.table) return "";
+    return element.table.tableRows.flatMap((row) => row.tableCells.map((cell) => googleDocumentContentText(cell.content))).join("");
+  }).join("");
+}
+
+/** Text of a Google document without whitespace; equals editorDocumentTextDigest of the editor document that Google mirrors. */
+export function googleDocumentTextDigest(document) {
+  return googleDocumentContentText(document?.body?.content).replace(/\s+/g, "");
+}
+
+export function editorDocumentTextDigest(doc) {
+  return googleDocsPlainText(doc.content).replace(/\s+/g, "");
 }
 
 /** Compares a Google Docs readback with the editor document, block by block, in the form a pull would produce. */
@@ -1156,6 +1173,15 @@ function precedingListBulletRequests(stepDocument, nextDoc, previousStart, delet
     : [];
 }
 
+function containsGoogleDocsList(doc, from, to) {
+  let found = false;
+  doc.slice(from, to).content.descendants((node) => {
+    found ||= isGoogleDocsListNode(node);
+    return !found;
+  });
+  return found;
+}
+
 function layoutParagraphs(doc, from, to) {
   const paragraphs = [];
   let supported = true;
@@ -1444,12 +1470,14 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
         ...textStyle,
       } }], { fields: textStyle.fields });
     }
+    const liftsNestedItems = json.stepType === "replaceAround" && containsGoogleDocsList(stepDocument, json.gapFrom, json.gapTo);
     if (
       json.stepType === "replaceAround" &&
       json.insert === 1 &&
       json.slice?.content?.length === 2 &&
       json.slice.content.every((node) => ["bulletList", "orderedList"].includes(node.type))
     ) {
+      if (liftsNestedItems) return finishWithBlockLayoutFallback("exit-list-with-nested-items");
       return finish("exit-list", [{ deleteParagraphBullets: {
         range: { startIndex: mappedStart, endIndex: mappedEnd },
       } }]);
@@ -1463,6 +1491,7 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       return finishWithBlockLayoutFallback("delete-across-blocks");
     }
     if (json.stepType === "replaceAround" && json.insert === 0 && json.gapFrom > json.from) {
+      if (liftsNestedItems) return finishWithBlockLayoutFallback("remove-list-with-nested-items");
       return finish("remove-list", [{ deleteParagraphBullets: {
         range: { startIndex: mappedStart, endIndex: mappedEnd },
       } }]);
@@ -1541,6 +1570,7 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       json.slice?.openStart === 1 &&
       ["bulletList", "orderedList"].includes(insertedNode?.type)
     ) {
+      if (liftsNestedItems) return finishWithBlockLayoutFallback("remove-list-item-with-nested-items");
       return finish("remove-list-item", [{ deleteParagraphBullets: {
         range: { startIndex: mappedStart, endIndex: mappedEnd },
       } }]);
@@ -1552,6 +1582,10 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       if (json.insert === 1) {
         return finish("switch-list", googleDocsListRebuildRequests(nextDoc, json.from));
       }
+      const createdList = nextDoc.nodeAt(json.from);
+      const absorbsFollowingItems = isGoogleDocsListNode(createdList)
+        && json.from + createdList.nodeSize > step.getMap().map(json.to, 1);
+      if (absorbsFollowingItems) return finish("create-list-joining-following-items", googleDocsListRebuildRequests(nextDoc, json.from));
       const range = { startIndex: mappedStart, endIndex: mappedEnd };
       return finish("create-list", [{ createParagraphBullets: {
         range,
@@ -1856,13 +1890,31 @@ const GOOGLE_DOCS_STRUCTURE_INSERT_REQUESTS = new Set([
 ]);
 
 export function transactionsToGoogleDocsBatchUpdatePhases(transactions) {
-  return requestGroupsToGoogleDocsBatchUpdatePhases(transactions.map(
+  return transactionsToGoogleDocsPushPlan(transactions).phases.map(({ requests }) => requests);
+}
+
+/**
+ * Splits the requests of each transaction into batchUpdate phases (structural inserts end a phase).
+ * `completesThrough` is the number of leading transactions fully applied once that phase succeeds.
+ * `initiallyComplete` counts leading transactions that need no request at all.
+ */
+export function transactionsToGoogleDocsPushPlan(transactions) {
+  const requestGroups = transactions.map(
     ({ transaction, before }) => transactionToGoogleDocsBatchUpdateRequests(transaction, before),
-  ));
+  );
+  return {
+    ...planGoogleDocsBatchUpdatePhases(requestGroups),
+    requestCounts: requestGroups.map((requests) => requests.length),
+  };
 }
 
 function requestGroupsToGoogleDocsBatchUpdatePhases(requestGroups) {
+  return planGoogleDocsBatchUpdatePhases(requestGroups).phases.map(({ requests }) => requests);
+}
+
+export function planGoogleDocsBatchUpdatePhases(requestGroups) {
   const phases = [];
+  const groupLastPhases = [];
   let currentPhase = [];
   for (const requests of requestGroups) {
     let lastStructureInsert = requests.reduce((lastIndex, request, index) => (
@@ -1876,15 +1928,27 @@ function requestGroupsToGoogleDocsBatchUpdatePhases(requestGroups) {
     }
     if (lastStructureInsert < 0) {
       currentPhase.push(...requests);
+      groupLastPhases.push(requests.length ? phases.length : null);
       continue;
     }
 
     currentPhase.push(...requests.slice(0, lastStructureInsert + 1));
     if (currentPhase.length) phases.push(currentPhase);
     currentPhase = requests.slice(lastStructureInsert + 1);
+    groupLastPhases.push(currentPhase.length ? phases.length : phases.length - 1);
   }
   if (currentPhase.length) phases.push(currentPhase);
-  return phases;
+
+  let latestPhase = -1;
+  const completionPhases = groupLastPhases.map((phase) => {
+    latestPhase = Math.max(latestPhase, phase ?? -1);
+    return latestPhase;
+  });
+  const completedBy = (phaseIndex) => completionPhases.filter((phase) => phase <= phaseIndex).length;
+  return {
+    phases: phases.map((requests, index) => ({ requests, completesThrough: completedBy(index) })),
+    initiallyComplete: completedBy(-1),
+  };
 }
 
 export async function pushGoogleDocsTransactions(transactions, syncState, { onReadback } = {}) {
@@ -1899,29 +1963,49 @@ export async function pushGoogleDocsTransactions(transactions, syncState, { onRe
   return pushGoogleDocsPhases(phases, syncState, onReadback);
 }
 
+function googleDocsRequestError(payload, fallbackMessage, status) {
+  const error = new Error(payload?.detail || fallbackMessage);
+  error.status = status;
+  return error;
+}
+
+export async function postGoogleDocsBatchUpdate({ documentId, targetRevisionId, requests }) {
+  window.dispatchEvent(new CustomEvent("kindred:google-docs-push", { detail: { requests } }));
+  const response = await fetch("/api/google-docs/batch-update", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ documentId, targetRevisionId, requests }),
+  });
+  const payload = await response.json();
+  if (!response.ok) throw googleDocsRequestError(payload, "Google Docs push failed", response.status);
+  return payload;
+}
+
+export async function readGoogleDocument(documentId) {
+  const response = await fetch(`/api/google-docs/document?documentId=${encodeURIComponent(documentId)}`);
+  const payload = await response.json();
+  if (!response.ok) throw googleDocsRequestError(payload, "Google Docs readback failed", response.status);
+  debugEvent("gdocsSync", "push-readback", {
+    document: summarizeGoogleDocument(payload.document),
+    revisionId: payload.revisionId,
+  });
+  return payload;
+}
+
+/** Revision of the document right after a batchUpdate; `targetRevisionId` in the response only echoes the request. */
+export function googleDocsRevisionFromBatchUpdate(payload) {
+  return payload?.writeControl?.requiredRevisionId ?? null;
+}
+
 async function pushGoogleDocsPhases(phases, syncState, onReadback) {
   let nextSyncState = syncState;
   for (const requests of phases) {
-    window.dispatchEvent(new CustomEvent("kindred:google-docs-push", { detail: { requests } }));
-    const response = await fetch("/api/google-docs/batch-update", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        documentId: nextSyncState.documentId,
-        targetRevisionId: nextSyncState.revisionId,
-        requests,
-      }),
+    await postGoogleDocsBatchUpdate({
+      documentId: nextSyncState.documentId,
+      targetRevisionId: nextSyncState.revisionId,
+      requests,
     });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.detail || "Google Docs push failed");
-
-    const documentResponse = await fetch(`/api/google-docs/document?documentId=${encodeURIComponent(nextSyncState.documentId)}`);
-    const documentPayload = await documentResponse.json();
-    if (!documentResponse.ok) throw new Error(documentPayload.detail || "Google Docs readback failed");
-    debugEvent("gdocsSync", "push-readback", {
-      document: summarizeGoogleDocument(documentPayload.document),
-      revisionId: documentPayload.revisionId,
-    });
+    const documentPayload = await readGoogleDocument(nextSyncState.documentId);
     nextSyncState = { ...nextSyncState, revisionId: documentPayload.revisionId };
     onReadback?.(documentPayload.document);
   }

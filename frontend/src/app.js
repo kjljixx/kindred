@@ -29,6 +29,7 @@ import {
   captureViewAnchor,
   restoreViewAnchor,
   resolveAllConflictsToTheirs,
+  htmlToEditorDoc,
 } from "./tiptapEditor.js";
 import { bindLongPress } from "./longPress.js";
 import { loadColoris, loadHtmlDiff, preloadOptionalAssets } from "./optionalAssets.js";
@@ -44,16 +45,19 @@ import {
   buildProseMirrorToGoogleDocsPositionMap,
   compareGoogleDocumentToEditorDoc,
   createGoogleDocument,
+  editorDocumentTextDigest,
+  googleDocumentTextDigest,
   fetchGoogleDocumentRevision,
   googleDocumentIdFromUrl,
   initialGoogleDocsPushProblems,
   needsGoogleDocsAuthentication,
   pullGoogleDocument as pullGoogleDocumentFromApi,
-  pushGoogleDocsTransactions,
   pushGoogleDocument,
   googleDocsTransactionsFromEditorEvent,
 } from "./gdocsSync.js";
 import { assertGoogleDocsCompatibilityConfig, CONFIG } from "./config.js";
+import { createGoogleDocsPoller, createGoogleDocsPushQueue } from "./gdocsSyncQueue.js";
+import { createLocalChangeJournal, mergePendingEditsIntoPull } from "./gdocsRebase.js";
 import {
   wantsStyledDiffExport,
   hasDiffMarkers,
@@ -324,14 +328,13 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   let tipTap = null;
   let suppressEditorUpdate = false;
   let googleDocsSync = null;
-  const pendingGoogleDocsTransactions = [];
   let googleDocsSyncInProgress = false;
-  let googleDocsPollTimer = null;
-  let googleDocsPollingStarted = false;
   let googleDocsTransactionId = 0;
   let googleDocsSyncGeneration = 0;
   let googleDocsSyncErrorMessage = null;
-  const GOOGLE_DOCS_POLL_INTERVAL_MS = 200;
+  let googleDocsReconcile = null;
+  let googleDocsPulling = false;
+  let googleDocsPullRequired = false;
   const GOOGLE_DOCS_PAUSED_STATUS = "google doc changed; sync resumes after review";
   let googleDocsSyncPaused = false;
   const googleDocsTabId = crypto.randomUUID();
@@ -348,19 +351,37 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     debugEvent("gdocsSync", event, detail);
   }
 
+  const googleDocsQueue = createGoogleDocsPushQueue({
+    report: (event, detail) => reportGoogleDocsSync(event, { ...googleDocsSyncState(), ...detail }),
+  });
+  const googleDocsPoller = createGoogleDocsPoller({ tick: syncGoogleDocs });
+  const googleDocsJournal = createLocalChangeJournal();
+
   function googleDocsSyncState() {
     return {
       documentId: googleDocsSync?.documentId ?? null,
       revisionId: googleDocsSync?.revisionId ?? null,
-      pendingTransactions: pendingGoogleDocsTransactions.length,
+      pendingTransactions: googleDocsQueue.size,
       inProgress: googleDocsSyncInProgress,
     };
+  }
+
+  function trackSkippedGoogleDocsChange(transaction, before, skipReason) {
+    if (!googleDocsSync || !transaction.docChanged || skipReason === "rebase") return;
+    if (transaction.getMeta("skipGoogleDocsSync")) {
+      googleDocsJournal.record({ transaction, before, entry: null });
+      return;
+    }
+    googleDocsJournal.invalidate(skipReason);
   }
 
   function replaceGoogleDocsSync(syncState) {
     googleDocsSyncGeneration += 1;
     googleDocsSync = syncState;
-    pendingGoogleDocsTransactions.length = 0;
+    googleDocsQueue.clear();
+    googleDocsJournal.reset();
+    googleDocsPullRequired = false;
+    googleDocsReconcile = null;
     lastGoogleDocsActivity = Date.now();
     setGoogleDocsSyncPaused(false);
   }
@@ -406,28 +427,93 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     }
   }
 
-  async function drainGoogleDocsTransactions(syncState, generation) {
-    assertGoogleDocsCompatibilityConfig(syncState);
-    const transactions = pendingGoogleDocsTransactions.slice();
-    if (!transactions.length) return;
-    transactions.forEach(({ detail }) => reportGoogleDocsSync("started", detail));
-    let lastReadback = null;
-    const nextSync = await pushGoogleDocsTransactions(transactions, syncState, {
-      onReadback: (document) => { lastReadback = document; },
-    });
-    if (!isCurrentGoogleDocsSync(syncState, generation)) return;
-    if (debugOption("verifyGoogleDocsPush") && lastReadback) {
-      verifyGoogleDocsPush(lastReadback, transactions.at(-1).expectedDoc, nextSync.revisionId);
-    }
-    googleDocsSync = nextSync;
-    pendingGoogleDocsTransactions.splice(0, transactions.length);
-    transactions.forEach(({ detail }) => {
+  function settleGoogleDocsTransactions(entries, revisionId, extraDetail = {}) {
+    entries.forEach(({ detail }) => {
       reportGoogleDocsSync("settled", {
         ...detail,
-        revisionId: nextSync.revisionId,
-        pendingTransactions: pendingGoogleDocsTransactions.length,
+        ...extraDetail,
+        revisionId,
+        pendingTransactions: googleDocsQueue.size,
       });
     });
+  }
+
+  function dropGoogleDocsTransactions({ dropped, error }) {
+    const reason = String(error.message || error);
+    console.error(`[gdocsSync] dropping ${dropped.length} local edit(s) Google keeps rejecting; resetting the editor to the Google Doc`, error);
+    reportGoogleDocsSync("dropped", {
+      ...googleDocsSyncState(),
+      droppedTransactions: dropped.map(({ detail }) => detail?.transactionId),
+      error: reason,
+    });
+    settleGoogleDocsTransactions(dropped, googleDocsSync?.revisionId ?? null, { dropped: true });
+    googleDocsReconcile = { discarded: dropped.length, reason };
+    setStatus(`google docs rejected ${pluralize(dropped.length, "local edit")} (${reason}); resetting to the google doc`, "warn");
+  }
+
+  async function reconcileGoogleDocsAfterDrop(syncState, generation) {
+    const discarded = googleDocsReconcile.discarded + googleDocsQueue.size;
+    const pulled = await pullGoogleDocument({ clearPendingTransactions: true, syncState, generation });
+    if (!pulled || !isCurrentGoogleDocsSync(syncState, generation)) {
+      if (googleDocsReconcile && !googleDocsReconcile.warned) {
+        console.warn("[gdocsSync] reset to the Google Doc did not finish; retrying on each poll until it does");
+        googleDocsReconcile.warned = true;
+      }
+      return;
+    }
+    const { reason } = googleDocsReconcile;
+    googleDocsReconcile = null;
+    reportGoogleDocsSync("reconciled", { ...googleDocsSyncState(), discardedTransactions: discarded, error: reason });
+    setStatus(
+      `google docs rejected ${pluralize(discarded, "local edit")} (${reason}); they were discarded and the editor now matches the google doc`,
+      "warn",
+    );
+  }
+
+  function detectForeignGoogleDocsEdits({ readback, entries, remoteChangeDuringPush }, syncState) {
+    if (!CONFIG.googleDocs.sync.detectForeignEditsAfterPush || remoteChangeDuringPush || !readback || !entries.length) return;
+    const expectedText = editorDocumentTextDigest(entries.at(-1).expectedDoc);
+    const googleText = googleDocumentTextDigest(readback.document);
+    if (expectedText === googleText) return;
+    googleDocsPullRequired = true;
+    reportGoogleDocsSync("foreign-edits-detected", {
+      ...googleDocsSyncState(),
+      documentId: syncState.documentId,
+      expectedChars: expectedText.length,
+      googleChars: googleText.length,
+    });
+  }
+
+  async function drainGoogleDocsTransactions(syncState, generation, { remoteMayBePresent = false } = {}) {
+    assertGoogleDocsCompatibilityConfig(syncState);
+    googleDocsQueue.entries().forEach(({ detail }) => reportGoogleDocsSync("started", detail));
+    const result = await googleDocsQueue.drain(syncState, {
+      readbackWhenEmpty: debugOption("verifyGoogleDocsPush"),
+      onApplied: ({ entries, revisionId }) => {
+        if (!isCurrentGoogleDocsSync(syncState, generation)) return;
+        googleDocsSync = { ...googleDocsSync, revisionId };
+        googleDocsJournal.settle(entries);
+        if (!googleDocsQueue.size) googleDocsJournal.reset();
+        if (remoteMayBePresent) googleDocsPullRequired = true;
+        settleGoogleDocsTransactions(entries, revisionId);
+      },
+    });
+    if (!isCurrentGoogleDocsSync(syncState, generation)) return;
+    if (result.status === "dropped") {
+      dropGoogleDocsTransactions(result);
+      return;
+    }
+    if (result.status === "settled" && !remoteMayBePresent) detectForeignGoogleDocsEdits(result, syncState);
+    if (result.status !== "settled" || !debugOption("verifyGoogleDocsPush")) return;
+    if (result.remoteChangeDuringPush) {
+      console.info("[gdocsSync] skipping push verification: the readback also contains a remote edit that the next poll will pull");
+      return;
+    }
+    if (!result.readback) {
+      console.warn("[gdocsSync] push verification skipped: the readback failed");
+      return;
+    }
+    verifyGoogleDocsPush(result.readback.document, result.entries.at(-1).expectedDoc, result.revisionId);
   }
 
   function setGoogleDocsSyncPaused(paused) {
@@ -437,12 +523,16 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   }
 
   async function syncGoogleDocs() {
-    if (!googleDocsSync || googleDocsSyncInProgress || converting) return;
+    if (!googleDocsSync || converting) return;
     googleDocsSyncInProgress = true;
     const syncState = googleDocsSync;
     const generation = googleDocsSyncGeneration;
     try {
       assertGoogleDocsCompatibilityConfig(syncState);
+      if (googleDocsReconcile) {
+        await reconcileGoogleDocsAfterDrop(syncState, generation);
+        return;
+      }
       const poll = await fetchGoogleDocumentRevision(syncState.documentId, {
         tabId: googleDocsTabId,
         background: document.hidden,
@@ -452,25 +542,35 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       if (!poll.checked) return;
       const remoteRevisionId = poll.revisionId;
       clearGoogleDocsSyncError();
-      const localChanged = pendingGoogleDocsTransactions.length > 0;
+      const localChanged = googleDocsQueue.size > 0;
       const remoteChanged = remoteRevisionId !== syncState.revisionId;
+      const remoteMayBePresent = remoteChanged || googleDocsPullRequired;
       if (remoteChanged) lastGoogleDocsActivity = Date.now();
       reportGoogleDocsSync("revision-poll", {
         ...googleDocsSyncState(),
         remoteRevisionId,
         localChanged,
         remoteChanged,
+        pullRequired: googleDocsPullRequired,
       }, true);
       const reviewing = dirtyReviewing || pendingMerge;
       setGoogleDocsSyncPaused(Boolean(remoteChanged && reviewing));
       if (googleDocsSyncPaused) return;
-      if (!localChanged && remoteChanged) {
+      if (!localChanged && remoteMayBePresent) {
         await pullGoogleDocument({ clearPendingTransactions: false, syncState, generation });
         return;
       }
       if (!localChanged) return;
-      await drainGoogleDocsTransactions(syncState, generation);
-      if (remoteChanged && isCurrentGoogleDocsSync(syncState, generation)) {
+      if (googleDocsPullRequired && !googleDocsQueue.hasPartialJob) {
+        await pullGoogleDocument({ clearPendingTransactions: false, syncState, generation });
+        return;
+      }
+      await drainGoogleDocsTransactions(syncState, generation, { remoteMayBePresent });
+      if (googleDocsReconcile) {
+        await reconcileGoogleDocsAfterDrop(syncState, generation);
+        return;
+      }
+      if ((remoteMayBePresent || googleDocsPullRequired) && isCurrentGoogleDocsSync(syncState, generation)) {
         await pullGoogleDocument({ clearPendingTransactions: false, syncState, generation });
       }
     } catch (err) {
@@ -483,27 +583,16 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       setGoogleDocsSyncError(err);
     } finally {
       googleDocsSyncInProgress = false;
-      scheduleGoogleDocsPoll();
     }
-  }
-
-  function scheduleGoogleDocsPoll() {
-    if (!googleDocsPollingStarted || googleDocsSyncInProgress) return;
-    if (googleDocsPollTimer != null) window.clearTimeout(googleDocsPollTimer);
-    googleDocsPollTimer = window.setTimeout(() => {
-      googleDocsPollTimer = null;
-      void syncGoogleDocs();
-    }, GOOGLE_DOCS_POLL_INTERVAL_MS);
   }
 
   function startGoogleDocsPolling() {
     debugEvent("gdocsSync", "config", {
-      pollIntervalMs: GOOGLE_DOCS_POLL_INTERVAL_MS,
+      sync: CONFIG.googleDocs.sync,
       verifyGoogleDocsPush: debugOption("verifyGoogleDocsPush"),
       compatibility: CONFIG.googleDocs.compatibility,
     });
-    googleDocsPollingStarted = true;
-    scheduleGoogleDocsPoll();
+    googleDocsPoller.start();
   }
 
   async function refreshGoogleDocsTarget() {
@@ -758,6 +847,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       keepTablesOutOfLists: () => CONFIG.googleDocs.compatibility.keepTablesOutOfLists,
       deleteTextOnlyAcrossTableBoundaries: () => CONFIG.googleDocs.compatibility.deleteTextOnlyAcrossTableBoundaries,
       pasteParagraphsAsListItems: () => CONFIG.googleDocs.compatibility.pasteParagraphsAsListItems,
+      splitMultiParagraphListItems: () => CONFIG.googleDocs.compatibility.splitMultiParagraphListItems,
     },
     onTransaction: (event) => {
       let queuedTransaction = false;
@@ -771,7 +861,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
             ? "selection-only"
             : suppressEditorUpdate
               ? "suppressed-editor-update"
-              : converting
+              : converting && !googleDocsPulling
                 ? "converting"
                 : null);
         const detail = {
@@ -787,23 +877,26 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
         };
         reportGoogleDocsSync("transaction", detail, true);
         if (skipReason) {
+          trackSkippedGoogleDocsChange(currentTransaction, before, skipReason);
           reportGoogleDocsSync("skipped", detail);
           continue;
         }
-        pendingGoogleDocsTransactions.push({
+        const entry = {
           transaction: currentTransaction,
           before,
           expectedDoc,
           detail,
-        });
+        };
+        googleDocsQueue.push(entry);
+        googleDocsJournal.record({ transaction: currentTransaction, before, entry });
         lastGoogleDocsActivity = Date.now();
         queuedTransaction = true;
         reportGoogleDocsSync("queued", {
           ...detail,
-          pendingTransactions: pendingGoogleDocsTransactions.length,
+          pendingTransactions: googleDocsQueue.size,
         });
       }
-      if (queuedTransaction) void syncGoogleDocs();
+      if (queuedTransaction) void googleDocsPoller.trigger();
     },
     onUpdate: () => {
       if (
@@ -4835,21 +4928,30 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       !isCurrentGoogleDocsSync(syncState, generation)
     ) return false;
     converting = true;
+    googleDocsPulling = true;
     updateCommitBtn();
     setStatus("pulling Google Doc...");
+    let notice = null;
     try {
       const pulled = await pullGoogleDocumentFromApi(syncState.documentId);
       if (!isCurrentGoogleDocsSync(syncState, generation)) return;
       const html = pulled.html;
-      suppressEditorUpdate = true;
-      try {
-        setHtml(tipTap, html, {
-          emitUpdate: false,
-          source: "google-docs-pull",
-          preserveSelection: true,
-        });
-      } finally {
-        suppressEditorUpdate = false;
+      const merge = clearPendingTransactions ? null : mergePendingEditsIntoGoogleDocsPull(html, pulled.revisionId);
+      notice = merge?.notice ?? null;
+      const merged = merge?.merged === true;
+      if (!merged) {
+        suppressEditorUpdate = true;
+        try {
+          setHtml(tipTap, html, {
+            emitUpdate: false,
+            source: "google-docs-pull",
+            preserveSelection: true,
+          });
+        } finally {
+          suppressEditorUpdate = false;
+        }
+        googleDocsQueue.clear();
+        googleDocsJournal.reset();
       }
       window.dispatchEvent(new CustomEvent("kindred:google-docs-pulled", {
         detail: {
@@ -4862,9 +4964,9 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
         documentId: syncState.documentId,
         revisionId: pulled.revisionId,
       };
+      googleDocsPullRequired = false;
       assertGoogleDocsCompatibilityConfig(googleDocsSync);
-      if (clearPendingTransactions) pendingGoogleDocsTransactions.length = 0;
-      currentHtml = html;
+      currentHtml = merged ? getHtml(tipTap) : html;
       currentText = getPlain(tipTap);
       dirtyReviewing = false;
       hasConflict = false;
@@ -4878,7 +4980,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       refreshStatusLeft();
       syncHeaderTitle();
       await refreshWorkingDirty();
-      setStatus("");
+      setStatus(notice ?? "", notice ? "warn" : "");
       return true;
     } catch (err) {
       if (!isCurrentGoogleDocsSync(syncState, generation)) return false;
@@ -4890,9 +4992,47 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       setGoogleDocsSyncError(err);
       return false;
     } finally {
+      googleDocsPulling = false;
       converting = false;
       updateCommitBtn();
     }
+  }
+
+  function mergePendingEditsIntoGoogleDocsPull(html, revisionId) {
+    if (!googleDocsQueue.size) return null;
+    const report = (event, detail) => reportGoogleDocsSync(event, { ...googleDocsSyncState(), ...detail });
+    suppressEditorUpdate = true;
+    let merge;
+    try {
+      merge = mergePendingEditsIntoPull({
+        editor: tipTap,
+        journal: googleDocsJournal,
+        queue: googleDocsQueue,
+        targetDoc: htmlToEditorDoc(tipTap, html),
+        report,
+      });
+    } catch (err) {
+      console.error("[gdocsSync] merging pending edits into the pulled Google Doc threw; the pull replaces them", err);
+      merge = { status: "fallback", reason: `merge-threw: ${err.message}`, discarded: googleDocsQueue.entries() };
+    } finally {
+      suppressEditorUpdate = false;
+    }
+    if (merge.status === "fallback") {
+      console.warn(`[gdocsSync] could not merge ${merge.discarded.length} pending edit(s) into the pulled Google Doc (${merge.reason}); the pull replaces them`);
+      settleGoogleDocsTransactions(merge.discarded, revisionId, { dropped: true, reason: merge.reason });
+      return {
+        merged: false,
+        notice: `google doc changed; ${pluralize(merge.discarded.length, "local edit")} could not be merged and ${merge.discarded.length === 1 ? "was" : "were"} discarded`,
+      };
+    }
+    const dropped = merge.dropped ?? [];
+    if (!dropped.length) return { merged: true };
+    console.warn(`[gdocsSync] ${dropped.length} local edit(s) overlapped remote changes and were dropped`);
+    settleGoogleDocsTransactions(dropped, revisionId, { dropped: true, reason: "overlaps-remote-change" });
+    return {
+      merged: true,
+      notice: `${pluralize(dropped.length, "local edit")} overlapped remote changes in the google doc and ${dropped.length === 1 ? "was" : "were"} dropped`,
+    };
   }
 
   function openImportDialog() {
@@ -6261,10 +6401,9 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       await applyBrowserRoute();
       startGoogleDocsPolling();
       document.addEventListener("visibilitychange", () => {
-        if (googleDocsPollTimer != null) window.clearTimeout(googleDocsPollTimer);
-        googleDocsPollTimer = null;
-        if (document.hidden) scheduleGoogleDocsPoll();
-        else void syncGoogleDocs();
+        googleDocsPoller.cancel();
+        if (document.hidden) googleDocsPoller.schedule();
+        else void googleDocsPoller.trigger();
       });
       updateMeta();
       void refreshActiveModel();
@@ -6278,7 +6417,6 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     }
   })();
   window.addEventListener("beforeunload", () => {
-    googleDocsPollingStarted = false;
-    if (googleDocsPollTimer != null) window.clearTimeout(googleDocsPollTimer);
+    googleDocsPoller.stop();
   }, { once: true });
 })();

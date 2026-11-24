@@ -1,7 +1,8 @@
-import { Editor, Extension, Node as TiptapNode } from "@tiptap/core";
+import { createDocument, Editor, Extension, Node as TiptapNode } from "@tiptap/core";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
 import { Fragment, Slice } from "@tiptap/pm/model";
+import { Mapping } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import {
   canonicalizeTextHtml,
@@ -80,11 +81,45 @@ function sliceContainsTable(slice) {
   return found;
 }
 
+function changedRangesInFinalDoc(transactions) {
+  const maps = transactions.flatMap((transaction) => transaction.mapping.maps);
+  return maps.flatMap((map, index) => {
+    const laterMaps = new Mapping(maps.slice(index + 1));
+    const ranges = [];
+    map.forEach((_oldStart, _oldEnd, newStart, newEnd) => {
+      ranges.push({ from: laterMaps.map(newStart, -1), to: laterMaps.map(newEnd, 1) });
+    });
+    return ranges;
+  });
+}
+
+/** Split positions that give every paragraph of a list item with several paragraphs an item of its own; nested lists stay with the paragraph before them. */
+function multiParagraphListItemSplitPositions(doc, ranges) {
+  const positions = [];
+  doc.descendants((node, position) => {
+    if (node.type.name !== "listItem") return true;
+    const touched = ranges.some(({ from, to }) => from <= position + node.nodeSize && to >= position);
+    if (!touched || node.childCount < 2) return true;
+    const childTypes = [];
+    node.forEach((child) => childTypes.push(child.type.name));
+    if (!childTypes.every((type) => ["paragraph", "bulletList", "orderedList"].includes(type))) {
+      debugEvent("editor", "list-item-paragraph-split-unsupported", { position, childTypes });
+      return true;
+    }
+    node.forEach((child, offset, index) => {
+      if (index > 0 && child.type.name === "paragraph") positions.push(position + 1 + offset);
+    });
+    return true;
+  });
+  return positions.sort((first, second) => first - second);
+}
+
 const GoogleDocsCompatibility = Extension.create({
   name: "googleDocsCompatibility",
 
   addOptions() {
     return {
+      splitMultiParagraphListItems: () => false,
       mergeAdjacentLists: () => false,
       preserveInitialTableParagraph: () => false,
       requireTableSeparatorParagraphs: () => false,
@@ -110,7 +145,21 @@ const GoogleDocsCompatibility = Extension.create({
     const requireParagraphsAroundTables = () =>
       this.options.requireParagraphsAroundTables?.() === true;
     const keepTablesOutOfLists = () => this.options.keepTablesOutOfLists?.() === true;
+    const splitMultiParagraphListItems = () => this.options.splitMultiParagraphListItems?.() === true;
     return [
+      new Plugin({
+        appendTransaction(transactions, _oldState, newState) {
+          if (!splitMultiParagraphListItems()) return null;
+          if (!transactions.some((transaction) => transaction.docChanged)) return null;
+          const positions = multiParagraphListItemSplitPositions(newState.doc, changedRangesInFinalDoc(transactions));
+          if (!positions.length) return null;
+          const transaction = newState.tr;
+          for (const position of [...positions].reverse()) transaction.split(position);
+          transaction.setMeta("skipGoogleDocsSync", "list-item-paragraph-split");
+          debugEvent("editor", "list-item-paragraph-split", { splitCount: positions.length, positions });
+          return transaction;
+        },
+      }),
       new Plugin({
         appendTransaction(transactions, oldState, newState) {
           if (!transactions.some((transaction) => transaction.docChanged)) return null;
@@ -3750,6 +3799,8 @@ export function createKindredEditor({
       InputDebug,
       TabIndent,
       GoogleDocsCompatibility.configure({
+        splitMultiParagraphListItems:
+          googleDocsCompatibility.splitMultiParagraphListItems ?? (() => false),
         mergeAdjacentLists: googleDocsCompatibility.mergeAdjacentLists ?? (() => false),
         preserveInitialTableParagraph:
           googleDocsCompatibility.preserveInitialTableParagraph ?? (() => false),
@@ -3891,6 +3942,11 @@ export function restoreViewAnchor(editor, scroller, viewAnchor) {
   const mapped = mapPositionAcrossReplacement(oldDoc, editor.state.doc, pos);
   const top = editor.view.coordsAtPos(mapped).top - scroller.getBoundingClientRect().top;
   scroller.scrollTop += top - offset;
+}
+
+/** The document `setHtml` would put into the editor for this HTML. */
+export function htmlToEditorDoc(editor, html) {
+  return createDocument(ensureHtml(html), editor.schema);
 }
 
 export function setHtml(editor, html, {

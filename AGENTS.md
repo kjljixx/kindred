@@ -16,6 +16,18 @@
   transaction plus its pre-transaction document (`before`) into Google Docs
   `batchUpdate` requests. Position mapping must use that pre-transaction document:
   Google indexes and ProseMirror node positions are not interchangeable.
+- Local edits and pulls are merged, not overwritten. `frontend/src/gdocsRebase.js` keeps a
+  journal of every document-changing editor transaction since the last state shared with
+  Google (queued edits plus skipped compatibility repairs). A pull that arrives while edits
+  are pending diffs `journal[0].before` against the pulled document (space and no-break space
+  compare equal), maps the journaled steps over that diff (prosemirror-collab style
+  invert/apply/re-apply), rewrites the queue entries onto the pulled document and revision,
+  and dispatches the merge as one `skipGoogleDocsSync: "rebase"` transaction. Edits that
+  cannot be mapped are dropped with a status message; if the merge cannot run, the pull
+  replaces the editor and discards the pending edits with a status message. Pushes still rely
+  on `targetRevisionId` (Google transforms them over remote edits); after such a push the
+  coordinator pulls (`googleDocsPullRequired`) so the editor sees the remote edit before any
+  later queued edit is pushed.
 - Structural requests (`insertTable`, row, or column inserts) run in their own phase.
   The code reads the document back after each phase because inserted structures change
   Google indexes before cell text or styling can be applied.
