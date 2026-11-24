@@ -3760,7 +3760,10 @@ export function createKindredEditor({
         view.dispatch(tr);
         return true;
       },
-      transformPasted: (slice, view) => pastedParagraphsAsListItems(slice, view.state.selection.$from),
+      transformPasted: (slice, view) =>
+        googleDocsCompatibility.pasteParagraphsAsListItems?.() === true
+          ? pastedParagraphsAsListItems(slice, view.state.selection.$from)
+          : slice,
       // Remove handlePaste and handleDrop to let TipTap parse HTML & paragraphs natively
     },
     onTransaction: ({ editor: ed, transaction, appendedTransactions = [] }) => {

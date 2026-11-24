@@ -8,6 +8,8 @@ const enabledConfig = {
       requireTableSeparatorParagraphs: true,
       disableTrailingNode: true,
       preserveInitialTableParagraph: true,
+      pasteParagraphsAsListItems: true,
+      treatArialAsDefaultFont: true,
     },
   },
 };
@@ -31,7 +33,8 @@ describe("Google Docs compatibility config", () => {
     )).toThrow(
       "Google Docs sync requires these compatibility features: "
       + "merge adjacent lists, require table-separator paragraphs, "
-      + "disable automatic trailing paragraphs, preserve the initial paragraph before tables.",
+      + "disable automatic trailing paragraphs, preserve the initial paragraph before tables, "
+      + "turn paragraphs pasted into a list item into list items, treat Arial as the default font.",
     );
   });
 });

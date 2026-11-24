@@ -751,12 +751,10 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       handleListConflictAction(action, listPos, conflictId),
     googleDocsCompatibility: {
       disableTrailingNode: CONFIG.googleDocs.compatibility.disableTrailingNode,
-      mergeAdjacentLists: () =>
-        Boolean(googleDocsSync) && CONFIG.googleDocs.compatibility.mergeAdjacentLists,
-      preserveInitialTableParagraph: () =>
-        Boolean(googleDocsSync) && CONFIG.googleDocs.compatibility.preserveInitialTableParagraph,
-      requireTableSeparatorParagraphs: () =>
-        Boolean(googleDocsSync) && CONFIG.googleDocs.compatibility.requireTableSeparatorParagraphs,
+      mergeAdjacentLists: () => CONFIG.googleDocs.compatibility.mergeAdjacentLists,
+      preserveInitialTableParagraph: () => CONFIG.googleDocs.compatibility.preserveInitialTableParagraph,
+      requireTableSeparatorParagraphs: () => CONFIG.googleDocs.compatibility.requireTableSeparatorParagraphs,
+      pasteParagraphsAsListItems: () => CONFIG.googleDocs.compatibility.pasteParagraphsAsListItems,
     },
     onTransaction: (event) => {
       let queuedTransaction = false;

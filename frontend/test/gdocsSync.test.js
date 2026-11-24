@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Fragment, Slice } from "@tiptap/pm/model";
 import { EditorState, Plugin } from "@tiptap/pm/state";
 import { AddMarkStep } from "@tiptap/pm/transform";
+import { CONFIG } from "../src/config.js";
 import { overlayKey } from "../src/editorKeys.js";
 import {
   buildProseMirrorToGoogleDocsPositionMap,
@@ -1982,7 +1983,11 @@ describe("list undo and paste fixes", () => {
   function captureListRequests(content, act) {
     const element = document.createElement("div");
     document.body.append(element);
-    const editor = createKindredEditor({ element, content, googleDocsCompatibility: { disableTrailingNode: true } });
+    const editor = createKindredEditor({
+      element,
+      content,
+      googleDocsCompatibility: { disableTrailingNode: true, pasteParagraphsAsListItems: () => true },
+    });
     const transactions = [];
     editor.on("transaction", ({ transaction }) => {
       if (transaction.docChanged) transactions.push(transaction);
@@ -2384,6 +2389,16 @@ describe("list pull and font cleanup", () => {
 
     it.each(["Arial, Helvetica, sans-serif", "Arial", "'Arial', sans-serif"])("clears the font family when %s is chosen", (family) => {
       expect(fontFamilyAfterSetting(family)).toEqual([]);
+    });
+
+    it("keeps Arial when the treatArialAsDefaultFont flag is off", () => {
+      const flags = CONFIG.googleDocs.compatibility;
+      flags.treatArialAsDefaultFont = false;
+      try {
+        expect(fontFamilyAfterSetting("Arial")).toEqual(["Arial"]);
+      } finally {
+        flags.treatArialAsDefaultFont = true;
+      }
     });
 
     it("replaces another font family with the default when Arial is chosen", () => {

@@ -9,6 +9,7 @@ import { TextAlign } from "@tiptap/extension-text-align";
 import { TextStyle } from "@tiptap/extension-text-style";
 import Color from "@tiptap/extension-color";
 import FontFamily from "@tiptap/extension-font-family";
+import { CONFIG } from "./config.js";
 import { fontNameFromCssValue } from "./fontCatalog.js";
 import { Table, TableRow, TableCell, TableHeader } from "@tiptap/extension-table";
 import { BulletList, OrderedList, ListItem } from "@tiptap/extension-list";
@@ -23,7 +24,9 @@ function safeImageSrc(value) {
   return /^(https?:|data:image\/|kindred-image:assets\/)/i.test(src) ? src : null;
 }
 
-const isGoogleDocsDefaultFont = (family) => fontNameFromCssValue(family).toLowerCase() === "arial";
+const isGoogleDocsDefaultFont = (family) =>
+  CONFIG.googleDocs.compatibility.treatArialAsDefaultFont
+  && fontNameFromCssValue(family).toLowerCase() === "arial";
 
 const KindredFontFamily = FontFamily.extend({
   addGlobalAttributes() {

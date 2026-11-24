@@ -8,6 +8,8 @@ export const CONFIG = {
       requireTableSeparatorParagraphs: true,
       disableTrailingNode: true,
       preserveInitialTableParagraph: true,
+      pasteParagraphsAsListItems: true,
+      treatArialAsDefaultFont: true,
     },
   },
   debug: {
@@ -36,6 +38,8 @@ const REQUIRED_GOOGLE_DOCS_COMPATIBILITY_FEATURES = {
   requireTableSeparatorParagraphs: "require table-separator paragraphs",
   disableTrailingNode: "disable automatic trailing paragraphs",
   preserveInitialTableParagraph: "preserve the initial paragraph before tables",
+  pasteParagraphsAsListItems: "turn paragraphs pasted into a list item into list items",
+  treatArialAsDefaultFont: "treat Arial as the default font",
 };
 
 export function assertGoogleDocsCompatibilityConfig(googleDocsSync, config = CONFIG) {
