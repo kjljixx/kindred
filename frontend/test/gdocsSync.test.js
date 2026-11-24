@@ -1549,10 +1549,15 @@ describe("Google Docs table push", () => {
     const requests = transactionToGoogleDocsBatchUpdateRequests(transaction, before);
     const phases = transactionsToGoogleDocsBatchUpdatePhases([{ transaction, before }]);
 
-    expect(requests.map((request) => Object.keys(request)[0])).toEqual(["insertTable", "deleteContentRange"]);
+    expect(requests.map((request) => Object.keys(request)[0])).toEqual([
+      "insertTable",
+      "deleteContentRange",
+      "deleteContentRange",
+    ]);
     expect(requests[0].insertTable.location.index).toBe(11);
     expect(requests[1].deleteContentRange.range).toEqual({ startIndex: 10, endIndex: 11 });
-    expect(phases).toEqual([requests]);
+    expect(requests[2].deleteContentRange.range).toEqual({ startIndex: 16, endIndex: 17 });
+    expect(phases.flat()).toEqual(requests);
     editor.destroy();
     editorElement.remove();
   });
@@ -1666,7 +1671,7 @@ describe("Google Docs table push", () => {
     editorElement.remove();
   });
 
-  it("removes Google's preceding separator when appending a table from an empty paragraph", () => {
+  it("keeps Google's preceding table intact when appending a table from an empty paragraph", () => {
     const editorElement = document.createElement("div");
     document.body.append(editorElement);
     let transaction = null;
@@ -1686,9 +1691,8 @@ describe("Google Docs table push", () => {
 
     const requests = transactionToGoogleDocsBatchUpdateRequests(transaction, before);
 
-    expect(requests.map((request) => Object.keys(request)[0])).toEqual(["insertTable", "deleteContentRange"]);
+    expect(requests.map((request) => Object.keys(request)[0])).toEqual(["insertTable"]);
     expect(requests[0].insertTable.location.index).toBe(6);
-    expect(requests[1].deleteContentRange.range).toEqual({ startIndex: 5, endIndex: 6 });
     editor.destroy();
     editorElement.remove();
   });

@@ -6,6 +6,9 @@ const enabledConfig = {
     compatibility: {
       mergeAdjacentLists: true,
       requireTableSeparatorParagraphs: true,
+      requireParagraphsAroundTables: true,
+      keepTablesOutOfLists: true,
+      deleteTextOnlyAcrossTableBoundaries: true,
       disableTrailingNode: true,
       preserveInitialTableParagraph: true,
       pasteParagraphsAsListItems: true,
@@ -33,6 +36,8 @@ describe("Google Docs compatibility config", () => {
     )).toThrow(
       "Google Docs sync requires these compatibility features: "
       + "merge adjacent lists, require table-separator paragraphs, "
+      + "require paragraphs before and after tables, keep tables out of list items, "
+      + "delete only text when a selection crosses a table boundary, "
       + "disable automatic trailing paragraphs, preserve the initial paragraph before tables, "
       + "turn paragraphs pasted into a list item into list items, treat Arial as the default font.",
     );

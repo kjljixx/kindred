@@ -6,6 +6,9 @@ export const CONFIG = {
     compatibility: {
       mergeAdjacentLists: true,
       requireTableSeparatorParagraphs: true,
+      requireParagraphsAroundTables: true,
+      keepTablesOutOfLists: true,
+      deleteTextOnlyAcrossTableBoundaries: true,
       disableTrailingNode: true,
       preserveInitialTableParagraph: true,
       pasteParagraphsAsListItems: true,
@@ -36,6 +39,9 @@ export const CONFIG = {
 const REQUIRED_GOOGLE_DOCS_COMPATIBILITY_FEATURES = {
   mergeAdjacentLists: "merge adjacent lists",
   requireTableSeparatorParagraphs: "require table-separator paragraphs",
+  requireParagraphsAroundTables: "require paragraphs before and after tables",
+  keepTablesOutOfLists: "keep tables out of list items",
+  deleteTextOnlyAcrossTableBoundaries: "delete only text when a selection crosses a table boundary",
   disableTrailingNode: "disable automatic trailing paragraphs",
   preserveInitialTableParagraph: "preserve the initial paragraph before tables",
   pasteParagraphsAsListItems: "turn paragraphs pasted into a list item into list items",

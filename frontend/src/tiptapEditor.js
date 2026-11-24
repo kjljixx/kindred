@@ -10,9 +10,11 @@ import {
   kindredContentExtensions,
   prettyPrintHtml,
   blockToHtml,
-  htmlToDoc
+  htmlToDoc,
+  positionAfterOutermostList
 } from "./kindredSchema.js";
 import { bindLongPress } from "./longPress.js";
+import { textOnlyTableBoundaryDeletion } from "./tableBoundaryDelete.js";
 import {
   DEFAULT_FONT_FAMILY,
   fontNameFromCssValue,
@@ -48,6 +50,36 @@ function storedMarksMatchLocked(storedMarks, lockedMarksJson, schema) {
 
 const formatLockPluginKey = new PluginKey("formatLock");
 
+const GOOGLE_DOCS_PARAGRAPH_TYPES = new Set(["paragraph", "bulletList", "orderedList"]);
+
+/** Google Docs keeps a paragraph (list items included) on both sides of every table. */
+function missingTableParagraphPositions(doc, { betweenTables, aroundTables }) {
+  const positions = [];
+  const lastIndex = doc.childCount - 1;
+  let position = 0;
+  let previous = null;
+  doc.forEach((node, _offset, index) => {
+    if (node.type.name === "table") {
+      const hasParagraphBefore = previous && GOOGLE_DOCS_PARAGRAPH_TYPES.has(previous.type.name);
+      const followsTable = previous?.type.name === "table";
+      if (!hasParagraphBefore && (followsTable ? betweenTables : aroundTables)) positions.push(position);
+      if (index === lastIndex && aroundTables) positions.push(position + node.nodeSize);
+    }
+    previous = node;
+    position += node.nodeSize;
+  });
+  return positions;
+}
+
+function sliceContainsTable(slice) {
+  let found = false;
+  slice.content.descendants((node) => {
+    if (node.type.name === "table") found = true;
+    return !found;
+  });
+  return found;
+}
+
 const GoogleDocsCompatibility = Extension.create({
   name: "googleDocsCompatibility",
 
@@ -56,7 +88,17 @@ const GoogleDocsCompatibility = Extension.create({
       mergeAdjacentLists: () => false,
       preserveInitialTableParagraph: () => false,
       requireTableSeparatorParagraphs: () => false,
+      requireParagraphsAroundTables: () => false,
+      keepTablesOutOfLists: () => false,
+      deleteTextOnlyAcrossTableBoundaries: () => false,
     };
+  },
+
+  dispatchTransaction({ transaction, next }) {
+    const rewritten = this.options.deleteTextOnlyAcrossTableBoundaries?.() === true
+      ? textOnlyTableBoundaryDeletion(this.editor.state, transaction)
+      : null;
+    next(rewritten ?? transaction);
   },
 
   addProseMirrorPlugins() {
@@ -65,79 +107,62 @@ const GoogleDocsCompatibility = Extension.create({
       this.options.preserveInitialTableParagraph?.() === true;
     const requireTableSeparatorParagraphs = () =>
       this.options.requireTableSeparatorParagraphs?.() === true;
+    const requireParagraphsAroundTables = () =>
+      this.options.requireParagraphsAroundTables?.() === true;
+    const keepTablesOutOfLists = () => this.options.keepTablesOutOfLists?.() === true;
     return [
       new Plugin({
         appendTransaction(transactions, oldState, newState) {
-          if (
-            preserveInitialTableParagraph()
-            && transactions.some((transaction) => transaction.docChanged)
+          if (!transactions.some((transaction) => transaction.docChanged)) return null;
+          const paragraph = newState.schema.nodes.paragraph.create();
+          const transaction = newState.tr;
+          const replacesInitialParagraphWithTable = preserveInitialTableParagraph()
             && oldState.doc.childCount === 1
             && oldState.doc.firstChild?.type.name === "paragraph"
             && oldState.doc.firstChild.content.size === 0
-            && newState.doc.firstChild?.type.name === "table"
-          ) {
-            const transaction = newState.tr.insert(
-              0,
-              newState.schema.nodes.paragraph.create(),
-            );
-            transaction.setMeta("skipGoogleDocsSync", "initial-table-paragraph-repair");
-            return transaction;
-          }
-          if (!requireTableSeparatorParagraphs()) return null;
-          if (!transactions.some((transaction) => transaction.docChanged)) return null;
-          const separatorPositions = [];
-          let position = 0;
-          let previousWasTable = false;
-          newState.doc.forEach((node) => {
-            if (previousWasTable && node.type.name === "table") {
-              separatorPositions.push(position);
-            }
-            previousWasTable = node.type.name === "table";
-            position += node.nodeSize;
-          });
-          if (!separatorPositions.length) return null;
+            && newState.doc.firstChild?.type.name === "table";
+          if (replacesInitialParagraphWithTable) transaction.insert(0, paragraph);
 
-          // A standalone separator deletion is a local no-op. A table command
-          // can also replace that separator, so only suppress the source
-          // transaction when removing the separator is the entire change.
-          let deletedSeparatorOnly = false;
-          let oldPosition = 0;
-          for (let index = 0; index + 2 < oldState.doc.childCount; index += 1) {
-            const before = oldState.doc.child(index);
-            const separator = oldState.doc.child(index + 1);
-            const after = oldState.doc.child(index + 2);
-            if (
-              before.type.name === "table"
-              && separator.type.name === "paragraph"
-              && separator.content.size === 0
-              && after.type.name === "table"
-              && newState.doc.maybeChild(index)?.type.name === "table"
-              && newState.doc.maybeChild(index + 1)?.type.name === "table"
-            ) {
-              const separatorPosition = oldPosition + before.nodeSize;
-              const withoutSeparator = oldState.tr.delete(
-                separatorPosition,
-                separatorPosition + separator.nodeSize,
-              ).doc;
-              if (withoutSeparator.eq(newState.doc)) {
-                deletedSeparatorOnly = true;
-                break;
-              }
-            }
-            oldPosition += before.nodeSize;
+          const aroundTables = requireParagraphsAroundTables();
+          const betweenTables = aroundTables || requireTableSeparatorParagraphs();
+          const positions = betweenTables
+            ? missingTableParagraphPositions(transaction.doc, { betweenTables, aroundTables })
+            : [];
+          for (const position of [...positions].reverse()) transaction.insert(position, paragraph);
+          if (!transaction.docChanged) return null;
+
+          const repairReason = positions.length ? "table-separator-repair" : "initial-table-paragraph-repair";
+          transaction.setMeta("skipGoogleDocsSync", repairReason);
+          // When the repair restores the previous document, the source change is a local no-op
+          // and Google must not receive it.
+          const restoresPreviousDocument = transaction.doc.eq(oldState.doc);
+          if (restoresPreviousDocument) {
+            for (const source of transactions) source.setMeta("skipGoogleDocsSync", repairReason);
           }
-          if (deletedSeparatorOnly) {
-            for (const transaction of transactions) {
-              transaction.setMeta("skipGoogleDocsSync", "table-separator-repair");
-            }
-          }
-          const transaction = newState.tr;
-          transaction.setMeta("skipGoogleDocsSync", "table-separator-repair");
-          const paragraph = newState.schema.nodes.paragraph.create();
-          for (const separatorPosition of separatorPositions.reverse()) {
-            transaction.insert(separatorPosition, paragraph);
-          }
+          debugEvent("editor", "table-paragraph-repair", {
+            insertedParagraphs: transaction.steps.length,
+            initialParagraph: replacesInitialParagraphWithTable,
+            positions,
+            restoresPreviousDocument,
+          });
           return transaction;
+        },
+      }),
+      new Plugin({
+        props: {
+          handlePaste: (view, _event, slice) => {
+            if (!keepTablesOutOfLists() || !sliceContainsTable(slice)) return false;
+            const insertionPosition = positionAfterOutermostList(view.state.selection.$from);
+            if (insertionPosition === null) return false;
+            const transaction = view.state.tr.replace(insertionPosition, insertionPosition, slice);
+            transaction.setSelection(TextSelection.near(
+              transaction.doc.resolve(transaction.mapping.map(insertionPosition)),
+              -1,
+            ));
+            view.dispatch(transaction.scrollIntoView());
+            debugEvent("editor", "table-paste-moved-after-list", { insertionPosition });
+            return true;
+          },
         },
       }),
       new Plugin({
@@ -3720,6 +3745,7 @@ export function createKindredEditor({
       ...kindredContentExtensions({
         mathLiveNodeView: createMathLiveNodeView,
         disableTrailingNode: googleDocsCompatibility.disableTrailingNode === true,
+        keepTablesOutOfLists: googleDocsCompatibility.keepTablesOutOfLists ?? (() => false),
       }),
       InputDebug,
       TabIndent,
@@ -3729,6 +3755,11 @@ export function createKindredEditor({
           googleDocsCompatibility.preserveInitialTableParagraph ?? (() => false),
         requireTableSeparatorParagraphs:
           googleDocsCompatibility.requireTableSeparatorParagraphs ?? (() => false),
+        requireParagraphsAroundTables:
+          googleDocsCompatibility.requireParagraphsAroundTables ?? (() => false),
+        keepTablesOutOfLists: googleDocsCompatibility.keepTablesOutOfLists ?? (() => false),
+        deleteTextOnlyAcrossTableBoundaries:
+          googleDocsCompatibility.deleteTextOnlyAcrossTableBoundaries ?? (() => false),
       }),
       ConflictParagraph,
       KeptSelection,

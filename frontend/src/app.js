@@ -754,6 +754,9 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       mergeAdjacentLists: () => CONFIG.googleDocs.compatibility.mergeAdjacentLists,
       preserveInitialTableParagraph: () => CONFIG.googleDocs.compatibility.preserveInitialTableParagraph,
       requireTableSeparatorParagraphs: () => CONFIG.googleDocs.compatibility.requireTableSeparatorParagraphs,
+      requireParagraphsAroundTables: () => CONFIG.googleDocs.compatibility.requireParagraphsAroundTables,
+      keepTablesOutOfLists: () => CONFIG.googleDocs.compatibility.keepTablesOutOfLists,
+      deleteTextOnlyAcrossTableBoundaries: () => CONFIG.googleDocs.compatibility.deleteTextOnlyAcrossTableBoundaries,
       pasteParagraphsAsListItems: () => CONFIG.googleDocs.compatibility.pasteParagraphsAsListItems,
     },
     onTransaction: (event) => {

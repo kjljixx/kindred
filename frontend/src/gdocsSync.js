@@ -198,9 +198,50 @@ export function joinListsAroundNestedLists(document) {
   return { ...document, lists, body: { ...document.body, content: joined } };
 }
 
+const CELL_LIST_SENTINEL_TEXT = "kindred-cell-list-sentinel";
+
+/**
+ * google-docs-hast reads the element before every list item, and a cell's first paragraph has none.
+ * Cells that open with a list item get a sentinel paragraph in front, removed again after conversion.
+ */
+function precedeCellListsWithSentinelParagraph(document) {
+  let sentinelCount = 0;
+  const sentinel = () => ({
+    paragraph: {
+      paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+      elements: [{ textRun: { content: `${CELL_LIST_SENTINEL_TEXT}
+`, textStyle: {} } }],
+    },
+  });
+  const withSentinels = (content) => content?.map((element) => {
+    const cells = element.table?.tableRows.map((row) => ({
+      ...row,
+      tableCells: row.tableCells.map((cell) => {
+        const content = withSentinels(cell.content);
+        const opensWithListItem = Boolean(cell.content?.[0]?.paragraph?.bullet);
+        if (opensWithListItem) sentinelCount += 1;
+        return { ...cell, content: opensWithListItem ? [sentinel(), ...content] : content };
+      }),
+    }));
+    return cells ? { ...element, table: { ...element.table, tableRows: cells } } : element;
+  });
+  const content = withSentinels(document.body?.content);
+  if (!sentinelCount) return document;
+  debugEvent("gdocsSync", "cell-list-sentinels-added", { sentinelCount });
+  return { ...document, body: { ...document.body, content } };
+}
+
+function removeCellListSentinels(source) {
+  source.body.querySelectorAll("td > p").forEach((paragraph) => {
+    if (paragraph.textContent === CELL_LIST_SENTINEL_TEXT) paragraph.remove();
+  });
+}
+
 export function googleDocumentToKindredHtml(document) {
-  const sourceHtml = unified().use(rehypeStringify).stringify(toHast(joinListsAroundNestedLists(document)));
+  const hast = toHast(precedeCellListsWithSentinelParagraph(joinListsAroundNestedLists(document)));
+  const sourceHtml = unified().use(rehypeStringify).stringify(hast);
   const source = new DOMParser().parseFromString(sourceHtml, "text/html");
+  removeCellListSentinels(source);
   invertGoogleDocumentColors(source);
   normalizeGoogleParagraphAlignment(source);
   restoreGoogleRepeatedSpaces(source);
@@ -873,9 +914,36 @@ function tableCellTextRequests(table, document, includeCell) {
   }
 
   return insertions
-    .sort((a, b) => b.index - a.index)
+    .sort((a, b) => a.index - b.index)
     .map(({ request }) => request)
     .concat(styleRequests);
+}
+
+const TABLE_CELL_TYPE_NAMES = new Set(["tableCell", "tableHeader"]);
+
+function endsAtTableCellContent(document, position) {
+  const $position = document.resolve(position);
+  return TABLE_CELL_TYPE_NAMES.has($position.parent.type.name)
+    && $position.parentOffset === $position.parent.content.size;
+}
+
+function wholeTableCellsBetween(document, from, to) {
+  const $from = document.resolve(from);
+  if ($from.parent.type.name !== "tableRow" || !$from.sameParent(document.resolve(to))) return null;
+  const cells = [];
+  $from.parent.forEach((node, offset) => {
+    const pos = $from.start() + offset;
+    if (pos >= from && pos + node.nodeSize <= to) cells.push({ node, pos });
+  });
+  const coversRange = cells.reduce((size, { node }) => size + node.nodeSize, 0) === to - from;
+  return cells.length && coversRange ? cells : null;
+}
+
+function tableCellsInSlice(slice) {
+  const cells = nodeChildren(slice.content);
+  const isCellRun = slice.openStart === 0 && slice.openEnd === 0
+    && cells.every((cell) => TABLE_CELL_TYPE_NAMES.has(nodeType(cell)));
+  return isCellRun ? cells : null;
 }
 
 function insertedTableCellTextRequests(operation, document) {
@@ -1251,8 +1319,9 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
         return true;
       });
     }
+    const mappedCellContentEnd = endsAtTableCellContent(stepDocument, json.to) ? mappedEnd : null;
     const deleteContentRequest = (startIndex, endIndex) => {
-      const preservesFinalNewline = endIndex === mappedDocumentEnd;
+      const preservesFinalNewline = endIndex === mappedDocumentEnd || endIndex === mappedCellContentEnd;
       const safeEndIndex = preservesFinalNewline ? endIndex - 1 : endIndex;
       if (startIndex >= safeEndIndex) return null;
       return { deleteContentRange: { range: { startIndex, endIndex: safeEndIndex } } };
@@ -1340,6 +1409,28 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
     }
     if (tableStructure.suppressedStepIndexes.has(stepIndex)) {
       return finish("table-structure-fragment", []);
+    }
+    const replacedCells = json.stepType === "replace" ? wholeTableCellsBetween(stepDocument, json.from, json.to) : null;
+    const replacementCells = replacedCells && tableCellsInSlice(step.slice);
+    if (replacedCells && replacementCells?.length === replacedCells.length) {
+      const cellRequests = [];
+      for (let index = replacedCells.length - 1; index >= 0; index -= 1) {
+        const { node, pos } = replacedCells[index];
+        const contentStart = stepPositionMap.mapPosition(pos + 1);
+        const contentEnd = stepPositionMap.mapPosition(pos + node.nodeSize - 1);
+        const replacementText = googleDocsPlainText(replacementCells[index].content);
+        if (contentStart < contentEnd - 1) {
+          cellRequests.push({ deleteContentRange: { range: { startIndex: contentStart, endIndex: contentEnd - 1 } } });
+        }
+        if (replacementText) cellRequests.push({ insertText: { location: { index: contentStart }, text: replacementText } });
+      }
+      cellRequests.push(...documentTextStyleRequests(
+        nextDoc,
+        buildProseMirrorToGoogleDocsPositionMap(nextDoc),
+        json.from,
+        json.from + step.slice.size,
+      ));
+      return finish("replace-table-cells", cellRequests, { cellCount: replacedCells.length });
     }
     if (isAdjacentListJoin(stepDocument, json)) {
       return finish("merge-adjacent-lists", googleDocsListRebuildRequests(
@@ -1508,8 +1599,8 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       json.slice?.content?.every((node) => node.type === "paragraph")
     ) {
       const insertedText = insertedStepText(nextDoc, json.from, json.from + step.slice.size);
-      const replacesDocumentEnd = mappedEnd === mappedDocumentEnd;
-      const replacementText = replacesDocumentEnd ? insertedText.replace(/\n$/, "") : insertedText;
+      const replacesSegmentEnd = mappedEnd === mappedDocumentEnd || mappedEnd === mappedCellContentEnd;
+      const replacementText = replacesSegmentEnd ? insertedText.replace(/\n$/, "") : insertedText;
       const replacementRequests = deleteContentRequests(mappedStart, mappedEnd);
       if (replacementText) {
         replacementRequests.push({
@@ -1584,23 +1675,49 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
         uri: json.slice.content[0].attrs?.src,
       } }]);
     }
-    if (json.stepType === "replace" && insertedNode?.type === "table") {
-      const table = transaction.doc.nodeAt(json.from);
-      const tableInfo = tableAtMappedPosition(tableInfos(transaction.doc), json.from);
+    const splitsParagraphAroundTable =
+      json.stepType === "replace"
+      && json.from === json.to
+      && stepDocument.resolve(json.from).depth === 1
+      && json.slice?.content?.length === 3
+      && json.slice.content[0].type === "paragraph"
+      && json.slice.content[1].type === "table"
+      && json.slice.content[2].type === "paragraph";
+    const insertedTable = splitsParagraphAroundTable ? json.slice.content[1]
+      : insertedNode?.type === "table" ? insertedNode : null;
+    if (json.stepType === "replace" && insertedTable) {
+      const tablePosition = json.from + (splitsParagraphAroundTable ? 1 : 0);
+      const table = transaction.doc.nodeAt(tablePosition);
+      const tableInfo = tableAtMappedPosition(tableInfos(transaction.doc), tablePosition);
+      const $insertion = stepDocument.resolve(json.from);
+      const blockBefore = $insertion.depth === 0 ? $insertion.nodeBefore : null;
       const replacedBlock = stepDocument.nodeAt(json.from);
       const replacesEmptyParagraph =
         replacedBlock?.type?.name === "paragraph"
         && replacedBlock.content.size === 0;
-      const insertsAtBlockBoundary = stepDocument.resolve(json.from).depth === 0 && mappedStart > 1;
+      const insertsAtBlockBoundary = $insertion.depth === 0 && mappedStart > 1;
       const replacesTerminalParagraph =
         replacedBlock?.type?.name === "paragraph"
         && Math.max(mappedStart, mappedEnd) === stepPositionMap.mapPosition(stepDocument.content.size);
+      const followsTable = blockBefore?.type.name === "table";
+      const insertsBetweenBlocks = insertsAtBlockBoundary && json.from === json.to && !replacesEmptyParagraph;
+      const touchesList = isGoogleDocsListNode(blockBefore) || isGoogleDocsListNode(replacedBlock);
+      const mergesIntoPrecedingParagraph =
+        insertsBetweenBlocks
+        && touchesList
+        && ["paragraph", "bulletList", "orderedList"].includes(replacedBlock?.type?.name);
+      const splitsListItemEnd =
+        insertsBetweenBlocks
+        && isGoogleDocsListNode(blockBefore)
+        && !mergesIntoPrecedingParagraph;
       const canReplaceParagraphSeparator =
         insertsAtBlockBoundary
         && replacedBlock?.type?.name === "paragraph"
         && !replacesEmptyParagraph
-        && !replacesTerminalParagraph;
-      const tableInsertionIndex = replacesEmptyParagraph
+        && !replacesTerminalParagraph
+        && !mergesIntoPrecedingParagraph
+        && !followsTable;
+      const tableInsertionIndex = replacesEmptyParagraph || followsTable || mergesIntoPrecedingParagraph
         ? mappedStart
         : insertsAtBlockBoundary && !replacesTerminalParagraph
           ? mappedStart - 1
@@ -1613,18 +1730,46 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       }
       requests.push({ insertTable: {
         location: { index: tableInsertionIndex },
-        rows: insertedNode.content.length,
-        columns: insertedNode.content[0]?.content?.length || 0,
+        rows: insertedTable.content.length,
+        columns: insertedTable.content[0]?.content?.length || 0,
       } });
-      if (replacesEmptyParagraph && tableInsertionIndex > 1) {
+      if (
+        (replacesEmptyParagraph && tableInsertionIndex > 1 && !followsTable)
+        || mergesIntoPrecedingParagraph
+      ) {
         requests.push({ deleteContentRange: {
           range: { startIndex: mappedStart - 1, endIndex: mappedStart },
+        } });
+      }
+      const keepsLeftHalfOfSplitParagraph = followsTable || tableInsertionIndex <= 1;
+      const nodeAfterReplacedParagraph = stepDocument.resolve(json.to).nodeAfter;
+      const leavesRedundantRightHalf =
+        replacesEmptyParagraph
+        && json.to === json.from + replacedBlock.nodeSize
+        && $insertion.depth === 0
+        && ["paragraph", "bulletList", "orderedList"].includes(nodeAfterReplacedParagraph?.type?.name);
+      if (leavesRedundantRightHalf && table?.type.name === "table") {
+        const rightHalfStart = resultingPositionMap.mapPosition(tablePosition + table.nodeSize)
+          + (keepsLeftHalfOfSplitParagraph ? 1 : 0);
+        requests.push({ deleteContentRange: {
+          range: { startIndex: rightHalfStart, endIndex: rightHalfStart + 1 },
         } });
       }
       if (table?.type.name === "table" && tableInfo) {
         requests.push(...tableCellTextRequests(tableInfo, transaction.doc, () => true));
       }
-      return finish("table-insert", requests);
+      if (splitsListItemEnd && table?.type.name === "table") {
+        const remainderStart = resultingPositionMap.mapPosition(tablePosition + table.nodeSize);
+        requests.push({ deleteParagraphBullets: {
+          range: { startIndex: remainderStart, endIndex: remainderStart + 1 },
+        } });
+      }
+      return finish("table-insert", requests, {
+        splitsParagraphAroundTable,
+        followsTable,
+        mergesIntoPrecedingParagraph,
+        splitsListItemEnd,
+      });
     }
     if (json.stepType !== "replace") return finishWithBlockLayoutFallback("skipped-non-replace");
     if (json.from < json.to && !json.slice?.content?.length) {
@@ -1639,6 +1784,16 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
           { deleteContentRange: { range: { startIndex: mappedStart - 1, endIndex: mappedEnd - 1 } } },
           ...precedingListBulletRequests(stepDocument, nextDoc, previousParagraph.start, json.from, json.to),
         ]);
+      }
+      const $deleteStart = stepDocument.resolve(json.from);
+      const $deleteEnd = stepDocument.resolve(json.to);
+      const deletesBlocksBeforeTable =
+        $deleteStart.depth === 0
+        && $deleteEnd.depth === 0
+        && $deleteEnd.nodeAfter?.type.name === "table"
+        && ["paragraph", "bulletList", "orderedList"].includes($deleteStart.nodeBefore?.type.name);
+      if (deletesBlocksBeforeTable) {
+        return finish("delete-blocks-before-table", deleteContentRequests(mappedStart - 1, mappedEnd - 1));
       }
       return finish("delete-content", deleteContentRequests(mappedStart, mappedEnd));
     }

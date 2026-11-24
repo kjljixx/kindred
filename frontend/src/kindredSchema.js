@@ -11,7 +11,8 @@ import Color from "@tiptap/extension-color";
 import FontFamily from "@tiptap/extension-font-family";
 import { CONFIG } from "./config.js";
 import { fontNameFromCssValue } from "./fontCatalog.js";
-import { Table, TableRow, TableCell, TableHeader } from "@tiptap/extension-table";
+import { Table, TableRow, TableCell, TableHeader, createTable } from "@tiptap/extension-table";
+import { TextSelection } from "@tiptap/pm/state";
 import { BulletList, OrderedList, ListItem } from "@tiptap/extension-list";
 
 function safeLinkHref(value) {
@@ -334,8 +335,54 @@ const KindredOrderedList = OrderedList.extend({
   },
 });
 
+/** Position right after the outermost list containing $pos, or null outside lists. */
+export function positionAfterOutermostList($pos) {
+  let listDepth = 0;
+  for (let depth = $pos.depth; depth > 0; depth -= 1) {
+    if (isListNode($pos.node(depth))) {
+      listDepth = depth;
+      while (listDepth > 2 && $pos.node(listDepth - 1).type.name === "listItem") listDepth -= 2;
+      break;
+    }
+  }
+  return listDepth ? $pos.after(listDepth) : null;
+}
+
+function isListNode(node) {
+  return node.type.name === "bulletList" || node.type.name === "orderedList";
+}
+
 /** Table node with optional 3-way/review conflict attrs. */
 const KindredTable = Table.extend({
+  addOptions() {
+    return {
+      ...this.parent?.(),
+      keepOutOfLists: () => false,
+    };
+  },
+  addCommands() {
+    const parentCommands = this.parent?.();
+    return {
+      ...parentCommands,
+      insertTable:
+        (options = {}) =>
+          (props) => {
+            const { tr, dispatch, editor } = props;
+            const insertionPosition = this.options.keepOutOfLists?.() === true
+              ? positionAfterOutermostList(tr.selection.$from)
+              : null;
+            if (insertionPosition === null) return parentCommands.insertTable(options)(props);
+            if (dispatch) {
+              const { rows = 3, cols = 3, withHeaderRow = true } = options;
+              const table = createTable(editor.schema, rows, cols, withHeaderRow);
+              tr.insert(insertionPosition, table)
+                .setSelection(TextSelection.near(tr.doc.resolve(insertionPosition + 1)))
+                .scrollIntoView();
+            }
+            return true;
+          },
+    };
+  },
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -482,6 +529,7 @@ export function canonicalizeTextHtml(html) {
 export function kindredContentExtensions({
   mathLiveNodeView = null,
   disableTrailingNode = false,
+  keepTablesOutOfLists = () => false,
 } = {}) {
   return [
     StarterKit.configure({
@@ -519,7 +567,8 @@ export function kindredContentExtensions({
     MathLiveNode.configure({ createNodeView: mathLiveNodeView }),
     KindredTable.configure({
       resizable: true,
-      lastColumnResizable: false
+      lastColumnResizable: false,
+      keepOutOfLists: keepTablesOutOfLists,
     }),
     TableRow,
     TableCell,
