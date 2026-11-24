@@ -194,6 +194,13 @@ function hasTextContent(node) {
   return (node?.content || []).some(hasTextContent);
 }
 
+function nearestMappedSide(baseToSide, fromIndex, step) {
+  for (let index = fromIndex + step; index >= 0 && index < baseToSide.length; index += step) {
+    if (baseToSide[index] != null) return baseToSide[index];
+  }
+  return null;
+}
+
 function reconcileEditedStructuralBlocks(baseBlocks, sideBlocks, mapping) {
   const mappedBaseIndexes = mapping.baseToSide
     .map((sideIndex, baseIndex) => sideIndex == null ? null : baseIndex)
@@ -226,10 +233,27 @@ function reconcileEditedStructuralBlocks(baseBlocks, sideBlocks, mapping) {
     if (mapping.baseToSide[baseIndex] != null) continue;
     const family = blockFamily(baseBlocks[baseIndex]);
     if (family === "p") continue;
+    const sideLowerBound = nearestMappedSide(mapping.baseToSide, baseIndex, -1);
+    const sideUpperBound = nearestMappedSide(mapping.baseToSide, baseIndex, 1);
     const isCandidate = (insert) => {
       const nearby =
         insert.afterBase === baseIndex || insert.afterBase === baseIndex - 1;
-      return nearby && blockFamily(sideBlocks[insert.sideIndex]) === family;
+      const keepsOrder =
+        (sideLowerBound == null || insert.sideIndex > sideLowerBound) &&
+        (sideUpperBound == null || insert.sideIndex < sideUpperBound);
+      if (nearby && !keepsOrder) {
+        debugEvent("align", "structural-match-crosses-neighbors", {
+          baseIndex,
+          sideIndex: insert.sideIndex,
+          sideLowerBound,
+          sideUpperBound,
+        });
+      }
+      return (
+        nearby &&
+        keepsOrder &&
+        blockFamily(sideBlocks[insert.sideIndex]) === family
+      );
     };
     const baseHasText = hasTextContent(baseBlocks[baseIndex]);
     let insertIndex = mapping.inserts.findIndex(

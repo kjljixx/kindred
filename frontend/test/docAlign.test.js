@@ -147,4 +147,29 @@ describe("alignTwoWay", () => {
       "Stable prompt.",
     ]);
   });
+  it("keeps current-document order when an edited list and an edited paragraph swap places", () => {
+    const before = htmlToDoc(`
+      <p>Stable opening.</p>
+      <p>Along those lines, the thesis focuses on testing the weakest assumptions first.</p>
+      <ol><li><p>What have you done to make your school better for other students?</p></li></ol>
+      <p>Stable closing.</p>
+    `);
+    const after = htmlToDoc(`
+      <p>Stable opening.</p>
+      <ol><li><p>What did you do to make your school better for other students this year?</p></li></ol>
+      <p>Along those lines, the thesis focuses on testing the weakest assumptions early.</p>
+      <p>Stable closing.</p>
+    `);
+
+    const projected = alignTwoWay(before, after)
+      .filter((operation) => operation.type !== "delete")
+      .map((operation) => operationTexts(operation).current);
+
+    expect(projected).toEqual([
+      "Stable opening.",
+      "What did you do to make your school better for other students this year?",
+      "Along those lines, the thesis focuses on testing the weakest assumptions early.",
+      "Stable closing.",
+    ]);
+  });
 });
