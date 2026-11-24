@@ -19,6 +19,11 @@ export function debugEnabled(scope) {
   return scopeEnabled(scope);
 }
 
+export function debugOption(name) {
+  const config = debugConfig();
+  return Boolean(config.enabled && config[name]);
+}
+
 function previewText(value, limit = 160) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   return text.length > limit ? `${text.slice(0, limit)}…` : text;

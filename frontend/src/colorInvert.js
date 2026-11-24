@@ -24,27 +24,50 @@ function rgbToOklab(r, g, b) {
   };
 }
 
-function oklabToRgb(l, a, b) {
+function oklabToLinearRgb(l, a, b) {
   const lRoot = l + 0.3963377774 * a + 0.2158037573 * b;
   const mRoot = l - 0.1055613458 * a - 0.0638541728 * b;
   const sRoot = l - 0.0894841775 * a - 1.291485548 * b;
   const lr = lRoot ** 3;
   const lg = mRoot ** 3;
   const lb = sRoot ** 3;
-  return {
-    r: linearToSrgb(4.0767416621 * lr - 3.3077115913 * lg + 0.2309699292 * lb),
-    g: linearToSrgb(-1.2684380046 * lr + 2.6097574011 * lg - 0.3413193965 * lb),
-    b: linearToSrgb(-0.0041960863 * lr - 0.7034186147 * lg + 1.707614701 * lb),
-  };
+  return [
+    4.0767416621 * lr - 3.3077115913 * lg + 0.2309699292 * lb,
+    -1.2684380046 * lr + 2.6097574011 * lg - 0.3413193965 * lb,
+    -0.0041960863 * lr - 0.7034186147 * lg + 1.707614701 * lb,
+  ];
 }
 
+function oklabToRgb(l, a, b) {
+  const [r, g, blue] = oklabToLinearRgb(l, a, b);
+  return { r: linearToSrgb(r), g: linearToSrgb(g), b: linearToSrgb(blue) };
+}
+
+function maxChromaInGamut(lightness, hue) {
+  let low = 0;
+  let high = 0.5;
+  for (let step = 0; step < 30; step += 1) {
+    const chroma = (low + high) / 2;
+    const channels = oklabToLinearRgb(lightness, chroma * Math.cos(hue), chroma * Math.sin(hue));
+    if (channels.every((channel) => channel >= -1e-6 && channel <= 1 + 1e-6)) low = chroma;
+    else high = chroma;
+  }
+  return low;
+}
+
+// Chroma stays relative to the sRGB gamut edge: absolute chroma gets clipped for saturated colors and cannot be restored by a second inversion.
 export function invertWordLuminanceWindow(r, g, b) {
   const { l, a, b: oklabB } = rgbToOklab(r, g, b);
+  const lightness = Math.max(0, Math.min(1, l));
   const invertedLightness = Math.pow(
-    1 - Math.pow(Math.max(0, Math.min(1, l)), LIGHTNESS_INVERSION_GAMMA),
+    1 - Math.pow(lightness, LIGHTNESS_INVERSION_GAMMA),
     1 / LIGHTNESS_INVERSION_GAMMA,
   );
-  return oklabToRgb(invertedLightness, a, oklabB);
+  const hue = Math.atan2(oklabB, a);
+  const maxChroma = maxChromaInGamut(lightness, hue);
+  const relativeChroma = maxChroma > 0 ? Math.min(1, Math.hypot(a, oklabB) / maxChroma) : 0;
+  const invertedChroma = relativeChroma * maxChromaInGamut(invertedLightness, hue);
+  return oklabToRgb(invertedLightness, invertedChroma * Math.cos(hue), invertedChroma * Math.sin(hue));
 }
 
 function hslToRgbFloat(h, s, l) {
@@ -181,6 +204,33 @@ export function invertColor(colorStr) {
 
 export function invertColorValue(colorStr) {
   return invertColor(colorStr);
+}
+
+const ROUND_TRIP_SEARCH_OFFSETS = [-2, -1, 0, 1, 2];
+
+/** Like invertColor, but picks the nearby 8-bit color whose own inversion lands closest to the input, so a push followed by a pull returns the original. */
+export function invertColorForRoundTrip(colorStr) {
+  const parsed = parseColor(colorStr);
+  if (!parsed || parsed.a === 0) return colorStr;
+  const target = [parsed.r, parsed.g, parsed.b].map(Math.round);
+  const start = invertWordLuminanceWindow(...target);
+  let best = null;
+  for (const dr of ROUND_TRIP_SEARCH_OFFSETS) {
+    for (const dg of ROUND_TRIP_SEARCH_OFFSETS) {
+      for (const db of ROUND_TRIP_SEARCH_OFFSETS) {
+        const candidate = [start.r + dr, start.g + dg, start.b + db];
+        if (candidate.some((channel) => channel < 0 || channel > 255)) continue;
+        const restored = invertWordLuminanceWindow(...candidate);
+        const error = Math.abs(restored.r - target[0]) + Math.abs(restored.g - target[1]) + Math.abs(restored.b - target[2]);
+        const offset = Math.abs(dr) + Math.abs(dg) + Math.abs(db);
+        if (!best || error < best.error || (error === best.error && offset < best.offset)) {
+          best = { candidate, error, offset };
+        }
+      }
+    }
+  }
+  const [r, g, b] = best.candidate;
+  return formatColor({ r, g, b, a: parsed.a }, colorStr);
 }
 
 export function invertStyleDeclaration(styleStr, invertFn = invertColor) {

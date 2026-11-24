@@ -1,6 +1,7 @@
 import { Editor, Extension, Node as TiptapNode } from "@tiptap/core";
 import Placeholder from "@tiptap/extension-placeholder";
 import { Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
+import { Fragment, Slice } from "@tiptap/pm/model";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import {
   canonicalizeTextHtml,
@@ -172,7 +173,6 @@ const GoogleDocsCompatibility = Extension.create({
 
           const transaction = newState.tr;
           transaction.setMeta("skipGoogleDocsSync", "adjacent-list-merge");
-          transaction.setMeta("addToHistory", false);
           for (const item of runs.reverse()) {
             transaction.replaceWith(
               item.from,
@@ -3668,6 +3668,19 @@ export function bindToolbar(editor, toolbarEl, { onStateChange } = {}) {
   };
 }
 
+/** Google Docs makes every pasted line inside a list a bullet, so paragraphs pasted into a list item become list items. */
+function pastedParagraphsAsListItems(slice, $from) {
+  const itemDepth = $from.depth - 1;
+  const paragraphs = slice.content.content;
+  const pastedIntoListItem = itemDepth > 0 && $from.node(itemDepth).type.name === "listItem";
+  if (!pastedIntoListItem || paragraphs.length < 2 || !paragraphs.every((node) => node.type.name === "paragraph")) {
+    return slice;
+  }
+  const list = $from.node(itemDepth - 1);
+  const items = paragraphs.map((paragraph) => $from.node(itemDepth).type.create(null, paragraph));
+  return new Slice(Fragment.from(list.type.create(list.attrs, items)), 3, 3);
+}
+
 /**
  * @param {object} opts
  * @param {HTMLElement} opts.element
@@ -3747,6 +3760,7 @@ export function createKindredEditor({
         view.dispatch(tr);
         return true;
       },
+      transformPasted: (slice, view) => pastedParagraphsAsListItems(slice, view.state.selection.$from),
       // Remove handlePaste and handleDrop to let TipTap parse HTML & paragraphs natively
     },
     onTransaction: ({ editor: ed, transaction, appendedTransactions = [] }) => {

@@ -13,6 +13,7 @@ export const CONFIG = {
   debug: {
     enabled: false,
     verbose: false,
+    verifyGoogleDocsPush: false, // after each push, compare the Google Doc readback with what a pull would produce
     scopes: {
       input: true,
       editor: true,

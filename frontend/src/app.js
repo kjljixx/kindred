@@ -42,6 +42,7 @@ import { createAnchorPlaceholders, createChatMarkdownStream, refreshChatAnchors,
 import { suggestionDiffParts } from "./suggestionDiff.js";
 import {
   buildProseMirrorToGoogleDocsPositionMap,
+  compareGoogleDocumentToEditorDoc,
   createGoogleDocument,
   fetchGoogleDocumentRevision,
   googleDocumentIdFromUrl,
@@ -61,6 +62,7 @@ import {
 import {
   debugEnabled,
   debugEvent,
+  debugOption,
   debugVerbose,
   startTrace,
   summarizeEditor,
@@ -383,13 +385,40 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     googleDocsSyncErrorMessage = null;
   }
 
+  function verifyGoogleDocsPush(readbackDocument, expectedDoc, revisionId) {
+    try {
+      const result = compareGoogleDocumentToEditorDoc(readbackDocument, expectedDoc);
+      const { mismatches, ...summary } = result;
+      if (result.matches) {
+        reportGoogleDocsSync("verify-ok", { ...googleDocsSyncState(), revisionId, ...summary });
+        return;
+      }
+      const detail = { ...googleDocsSyncState(), revisionId, ...summary, mismatches };
+      reportGoogleDocsSync("verify-mismatch", detail);
+      console.error("[gdocsSync] push verification failed: Google Doc differs from what a pull would produce", detail);
+      setStatus(
+        `google docs push mismatch: ${result.mismatchCount} block(s) differ from pull (see console)`,
+        "danger",
+      );
+    } catch (err) {
+      console.error("[gdocsSync] push verification could not run", err);
+      reportGoogleDocsSync("verify-error", { ...googleDocsSyncState(), error: String(err.message || err) });
+    }
+  }
+
   async function drainGoogleDocsTransactions(syncState, generation) {
     assertGoogleDocsCompatibilityConfig(syncState);
     const transactions = pendingGoogleDocsTransactions.slice();
     if (!transactions.length) return;
     transactions.forEach(({ detail }) => reportGoogleDocsSync("started", detail));
-    const nextSync = await pushGoogleDocsTransactions(transactions, syncState);
+    let lastReadback = null;
+    const nextSync = await pushGoogleDocsTransactions(transactions, syncState, {
+      onReadback: (document) => { lastReadback = document; },
+    });
     if (!isCurrentGoogleDocsSync(syncState, generation)) return;
+    if (debugOption("verifyGoogleDocsPush") && lastReadback) {
+      verifyGoogleDocsPush(lastReadback, transactions.at(-1).expectedDoc, nextSync.revisionId);
+    }
     googleDocsSync = nextSync;
     pendingGoogleDocsTransactions.splice(0, transactions.length);
     transactions.forEach(({ detail }) => {
@@ -468,6 +497,11 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   }
 
   function startGoogleDocsPolling() {
+    debugEvent("gdocsSync", "config", {
+      pollIntervalMs: GOOGLE_DOCS_POLL_INTERVAL_MS,
+      verifyGoogleDocsPush: debugOption("verifyGoogleDocsPush"),
+      compatibility: CONFIG.googleDocs.compatibility,
+    });
     googleDocsPollingStarted = true;
     scheduleGoogleDocsPoll();
   }
@@ -727,7 +761,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     onTransaction: (event) => {
       let queuedTransaction = false;
       const eventTransactions = googleDocsTransactionsFromEditorEvent(event);
-      for (const { transaction: currentTransaction, before } of eventTransactions) {
+      for (const { transaction: currentTransaction, before, expectedDoc } of eventTransactions) {
         const transactionId = ++googleDocsTransactionId;
         const skipReason = currentTransaction.getMeta("skipGoogleDocsSync")
           || (!googleDocsSync
@@ -758,6 +792,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
         pendingGoogleDocsTransactions.push({
           transaction: currentTransaction,
           before,
+          expectedDoc,
           detail,
         });
         lastGoogleDocsActivity = Date.now();

@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import { Fragment, Slice } from "@tiptap/pm/model";
 import { EditorState, Plugin } from "@tiptap/pm/state";
+import { AddMarkStep } from "@tiptap/pm/transform";
 import { overlayKey } from "../src/editorKeys.js";
 import {
   buildProseMirrorToGoogleDocsPositionMap,
+  compareGoogleDocumentToEditorDoc,
   fetchGoogleDocumentRevision,
   googleDocumentToKindredHtml,
   googleDocumentIdFromUrl,
+  joinListsAroundNestedLists,
   googleDocsTransactionsFromEditorEvent,
   needsGoogleDocsAuthentication,
   pullGoogleDocument,
@@ -15,6 +18,10 @@ import {
   transactionsToGoogleDocsBatchUpdatePhases,
 } from "../src/gdocsSync.js";
 import { bindToolbar, createKindredEditor, setHtml } from "../src/tiptapEditor.js";
+import { htmlToDoc } from "../src/kindredSchema.js";
+import { toHast } from "@googleworkspace/google-docs-hast";
+import { unified } from "unified";
+import rehypeStringify from "rehype-stringify";
 
 describe("Google Docs revision polling", () => {
   it("sends tab activity and preserves skipped-check responses", async () => {
@@ -158,6 +165,206 @@ describe("Google Docs pull", () => {
     element.remove();
   });
 
+  const googleDocumentWithText = (text, textStyle = {}) => ({
+    body: {
+      content: [{
+        startIndex: 1,
+        endIndex: text.length + 2,
+        paragraph: {
+          paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+          elements: [{
+            startIndex: 1,
+            endIndex: text.length + 2,
+            textRun: { content: `${text}\n`, textStyle },
+          }],
+        },
+      }],
+    },
+  });
+
+  const editorDocWithHtml = (html) => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content: html });
+    const doc = editor.state.doc;
+    editor.destroy();
+    element.remove();
+    return doc;
+  };
+
+  const googleDocumentWithTexts = (...texts) => ({
+    body: { content: texts.flatMap((text) => googleDocumentWithText(text).body.content) },
+  });
+
+  const editorDocWithPlainTexts = (...texts) => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element });
+    const doc = editor.schema.nodeFromJSON({
+      type: "doc",
+      content: texts.map((text) => ({ type: "paragraph", content: [{ type: "text", text }] })),
+    });
+    editor.destroy();
+    element.remove();
+    return doc;
+  };
+
+  describe("push verification", () => {
+    it("matches when the readback equals the editor document", () => {
+      const result = compareGoogleDocumentToEditorDoc(
+        googleDocumentWithText("Same"),
+        editorDocWithHtml("<p>Same</p>"),
+      );
+
+      expect(result).toMatchObject({
+        matches: true,
+        expectedBlockCount: 1,
+        actualBlockCount: 1,
+        mismatchCount: 0,
+        mismatches: [],
+      });
+    });
+
+    it("reports the differing block with both sides", () => {
+      const result = compareGoogleDocumentToEditorDoc(
+        googleDocumentWithText("Remote"),
+        editorDocWithHtml("<p>Local</p>"),
+      );
+
+      expect(result.matches).toBe(false);
+      expect(result.mismatchCount).toBe(1);
+      expect(result.mismatches[0]).toMatchObject({ index: 0 });
+      expect(result.mismatches[0].expected).toContain("Local");
+      expect(result.mismatches[0].actual).toContain("Remote");
+    });
+
+    it("reports blocks missing from the readback", () => {
+      const result = compareGoogleDocumentToEditorDoc(
+        googleDocumentWithText("One"),
+        editorDocWithHtml("<p>One</p><p>Two</p>"),
+      );
+
+      expect(result.mismatchCount).toBe(1);
+      expect(result.mismatches[0]).toMatchObject({ index: 1, actual: null });
+      expect(result.mismatches[0].expected).toContain("Two");
+    });
+  });
+
+  describe("verifier normalization", () => {
+    const compare = (text, textStyle, editorHtml) => compareGoogleDocumentToEditorDoc(
+      googleDocumentWithText(text, textStyle),
+      editorDocWithHtml(editorHtml),
+    );
+    const sizeStyle = (magnitude) => ({ fontSize: { magnitude, unit: "pt" } });
+    const familyStyle = (fontFamily) => ({ weightedFontFamily: { fontFamily, weight: 400 } });
+
+    const compareEdges = (googleText, editorText) => compareGoogleDocumentToEditorDoc(
+      googleDocumentWithTexts(googleText, "Next"),
+      editorDocWithPlainTexts(editorText, "Next"),
+    );
+
+    it("treats the pull's encoding of edge spaces as the editor's plain edge spaces", () => {
+      const result = compareEdges("  Edge ", "  Edge ");
+
+      expect(result.matches).toBe(true);
+    });
+
+    it("still reports changed text next to edge spaces", () => {
+      const result = compareEdges(" Remote ", " Local ");
+
+      expect(result.mismatchCount).toBe(1);
+    });
+
+    it("still reports a missing or extra edge space", () => {
+      expect(compareEdges("Edge", "Edge ").matches).toBe(false);
+      expect(compareEdges("Edge ", "Edge").matches).toBe(false);
+    });
+
+    it("still reports a changed interior space", () => {
+      const result = compareGoogleDocumentToEditorDoc(
+        googleDocumentWithTexts("Lead", "a  b"),
+        editorDocWithPlainTexts("Lead", "a b"),
+      );
+
+      expect(result.matches).toBe(false);
+    });
+
+    it("treats px and pt font sizes of the same size as equal", () => {
+      const result = compare(
+        "Sized",
+        sizeStyle(15),
+        '<p><span style="font-size: 20px">Sized</span></p>',
+      );
+
+      expect(result.matches).toBe(true);
+    });
+
+    it("still reports a different font size", () => {
+      const result = compare(
+        "Sized",
+        sizeStyle(16),
+        '<p><span style="font-size: 20px">Sized</span></p>',
+      );
+
+      expect(result.mismatchCount).toBe(1);
+    });
+
+    it("ignores the editor font fallback list when the first family matches", () => {
+      const result = compare(
+        "Mono",
+        familyStyle("Courier New"),
+        "<p><span style=\"font-family: 'Courier New', sans-serif\">Mono</span></p>",
+      );
+
+      expect(result.matches).toBe(true);
+    });
+
+    it("still reports a different font family", () => {
+      const result = compare(
+        "Mono",
+        familyStyle("Georgia"),
+        "<p><span style=\"font-family: 'Courier New', sans-serif\">Mono</span></p>",
+      );
+
+      expect(result.mismatchCount).toBe(1);
+    });
+
+    it("treats an explicit Arial font as no font because Google drops it", () => {
+      const result = compare(
+        "Plain",
+        {},
+        '<p><span style="font-family: Arial, Helvetica, sans-serif">Plain</span></p>',
+      );
+
+      expect(result.matches).toBe(true);
+    });
+
+    it("still reports a non-Arial font that Google lacks", () => {
+      const result = compare(
+        "Plain",
+        {},
+        "<p><span style=\"font-family: 'Courier New', sans-serif\">Plain</span></p>",
+      );
+
+      expect(result.mismatchCount).toBe(1);
+    });
+
+    it("still reports a different mark", () => {
+      expect(compare("Mark", {}, "<p><strong>Mark</strong></p>").matches).toBe(false);
+      expect(compare("Mark", { italic: true }, "<p><strong>Mark</strong></p>").matches).toBe(false);
+    });
+
+    it("still reports an extra block in the readback", () => {
+      const result = compareGoogleDocumentToEditorDoc(
+        googleDocumentWithTexts("One", "Two"),
+        editorDocWithHtml("<p>One</p>"),
+      );
+
+      expect(result.mismatches[0]).toMatchObject({ index: 1, expected: null });
+      expect(result.mismatches[0].actual).toContain("Two");
+    });
+  });
+
   it("preserves a permission response status for authentication handling", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
       ok: false,
@@ -220,7 +427,7 @@ describe("Google Docs pull", () => {
       },
     });
 
-    expect(html).toMatch(/^<p>&nbsp; a/);
+    expect(html).toMatch(/^<p>&nbsp;&nbsp;a/);
   });
 
   it("preserves trailing paragraph spaces used by Google Docs positions", () => {
@@ -418,7 +625,7 @@ describe("Google Docs pull", () => {
     const toolbar = document.createElement("div");
     toolbar.innerHTML = [
       '<select data-font-family>',
-      '<option value="Arial, Helvetica, sans-serif">Arial</option>',
+      '<option value="Verdana, Geneva, sans-serif">Verdana</option>',
       '<option value="\'Noto Sans\', sans-serif">Noto Sans</option>',
       "</select>",
     ].join("");
@@ -426,11 +633,11 @@ describe("Google Docs pull", () => {
 
     const editor = createKindredEditor({
       element: editorElement,
-      content: '<p><span style="font-family: Arial">Arial text</span></p>',
+      content: '<p><span style="font-family: Verdana">Verdana text</span></p>',
     });
     const binding = bindToolbar(editor, toolbar);
 
-    expect(toolbar.querySelector("[data-font-family]").value).toBe("Arial, Helvetica, sans-serif");
+    expect(toolbar.querySelector("[data-font-family]").value).toBe("Verdana, Geneva, sans-serif");
 
     binding.destroy();
     editor.destroy();
@@ -503,7 +710,7 @@ describe("Google Docs text push", () => {
 
     const requests = transactionToGoogleDocsBatchUpdateRequests(transaction, before);
     expect(requests.filter((request) => request.insertText).map((request) => request.insertText.text))
-      .toEqual(["First\nSecond\nThird"]);
+      .toEqual(["First\u000bSecond\u000bThird"]);
     editor.destroy();
     editorElement.remove();
   });
@@ -688,7 +895,7 @@ describe("Google Docs text push", () => {
     const requests = transactionToGoogleDocsBatchUpdateRequests(transaction, before);
     expect(requests[0].insertText).toEqual({
       location: { index: 8 },
-      text: "First\n\nSecond",
+      text: "First\u000b\u000bSecond",
     });
     expect(requests.some((request) => request.updateTextStyle?.textStyle.bold)).toBe(true);
     editor.destroy();
@@ -1627,11 +1834,14 @@ describe("Google Docs table push", () => {
       .mockResolvedValueOnce({ ok: true, json: async () => ({}) })
       .mockResolvedValueOnce({ ok: true, json: async () => ({ document: {}, revisionId: "revision-3" }) });
 
+    const readbackDocuments = [];
     const result = await pushGoogleDocsTransactions(
       [{ transaction, before }],
       { documentId: "document-1", revisionId: "revision-1" },
+      { onReadback: (document) => readbackDocuments.push(document) },
     );
 
+    expect(readbackDocuments).toHaveLength(2);
     const firstPush = JSON.parse(fetchMock.mock.calls[0][1].body);
     const secondPush = JSON.parse(fetchMock.mock.calls[2][1].body);
     expect(firstPush.targetRevisionId).toBe("revision-1");
@@ -1671,5 +1881,1137 @@ describe("Google Docs table push", () => {
 
     editor.destroy();
     editorElement.remove();
+  });
+});
+
+describe("text push fixes", () => {
+  function captureRequests(content, act) {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content });
+    const before = editor.state.doc;
+    const transactions = [];
+    editor.on("transaction", ({ transaction }) => {
+      if (transaction.docChanged) transactions.push(transaction);
+    });
+    act(editor);
+    const requests = transactions.flatMap((transaction) =>
+      transactionToGoogleDocsBatchUpdateRequests(transaction, transaction.before));
+    editor.destroy();
+    element.remove();
+    return { requests, before };
+  }
+
+  it("pushes a hard break as a vertical tab instead of a paragraph split", () => {
+    const { requests } = captureRequests("<p>ab</p>", (editor) => {
+      editor.commands.setTextSelection(2);
+      editor.commands.setHardBreak();
+    });
+    expect(requests).toEqual([{ insertText: { location: { index: 2 }, text: "\u000b" } }]);
+  });
+
+  it("keeps style ranges aligned after a hard break in pasted text", () => {
+    const { requests } = captureRequests("<p>before after</p>", (editor) => {
+      editor.commands.setTextSelection(8);
+      editor.view.pasteHTML("<strong>First<br>Second</strong>");
+    });
+    const ranges = requests.filter((request) => request.updateTextStyle).map((request) => request.updateTextStyle.range);
+    expect(requests[0].insertText.text).toBe("First\u000bSecond");
+    expect(ranges).toContainEqual({ startIndex: 14, endIndex: 20 });
+  });
+
+  it("replaces the grapheme cluster instead of inserting inside it", () => {
+    const { requests } = captureRequests("<p>Cafe\u0301 au lait</p>", (editor) => {
+      editor.commands.setTextSelection(5);
+      editor.view.dispatch(editor.state.tr.insertText("X"));
+    });
+    expect(requests.slice(0, 2)).toEqual([
+      { deleteContentRange: { range: { startIndex: 4, endIndex: 6 } } },
+      { insertText: { location: { index: 4 }, text: "eX\u0301" } },
+    ]);
+    const styleRanges = requests.slice(2).map((request) => request.updateTextStyle.range);
+    expect(styleRanges).toEqual([{ startIndex: 4, endIndex: 7 }]);
+  });
+
+  it("inserts normally at a grapheme cluster boundary", () => {
+    const { requests } = captureRequests("<p>Cafe\u0301 au lait</p>", (editor) => {
+      editor.commands.setTextSelection(6);
+      editor.view.dispatch(editor.state.tr.insertText("X"));
+    });
+    expect(requests[0]).toEqual({ insertText: { location: { index: 6 }, text: "X" } });
+  });
+
+  it("never emits a text style request with an empty range", () => {
+    const { requests } = captureRequests("<p>abc</p><p>def</p>", (editor) => {
+      const bold = editor.schema.marks.bold.create();
+      editor.view.dispatch(editor.state.tr.step(new AddMarkStep(5, 6, bold)));
+    });
+    expect(requests).toEqual([]);
+  });
+
+  it("pushes START when paragraph alignment is reset", () => {
+    const { requests } = captureRequests("<p style=\"text-align: center\">abc</p>", (editor) => {
+      editor.commands.setTextSelection(2);
+      editor.commands.unsetTextAlign();
+    });
+    expect(requests).toEqual([{ updateParagraphStyle: {
+      range: { startIndex: 1, endIndex: 5 },
+      paragraphStyle: { alignment: "START" },
+      fields: "alignment",
+    } }]);
+  });
+
+  it("resets alignment of paragraphs pasted over aligned paragraphs", () => {
+    const { requests } = captureRequests(
+      "<p style=\"text-align: center\">Apple</p><p style=\"text-align: center\">Banana</p>",
+      (editor) => {
+        editor.chain().focus().selectAll().run();
+        editor.view.pasteHTML("<p>Plum one</p><p>Plum two</p>");
+      },
+    );
+    const alignments = requests.filter((request) => request.updateParagraphStyle).map((request) => request.updateParagraphStyle);
+    expect(alignments.map(({ paragraphStyle }) => paragraphStyle.alignment)).toEqual(["START", "START"]);
+    expect(alignments.map(({ range }) => range)).toEqual([
+      { startIndex: 1, endIndex: 10 },
+      { startIndex: 10, endIndex: 19 },
+    ]);
+  });
+});
+
+describe("list undo and paste fixes", () => {
+  function captureListRequests(content, act) {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content, googleDocsCompatibility: { disableTrailingNode: true } });
+    const transactions = [];
+    editor.on("transaction", ({ transaction }) => {
+      if (transaction.docChanged) transactions.push(transaction);
+    });
+    act(editor);
+    const requestGroups = transactions.map((transaction) =>
+      transactionToGoogleDocsBatchUpdateRequests(transaction, transaction.before));
+    const doc = editor.state.doc.toString();
+    editor.destroy();
+    element.remove();
+    return { requestGroups, doc };
+  }
+
+  function textRange(editor, needle) {
+    let range = null;
+    editor.state.doc.descendants((node, position) => {
+      if (range || !node.isText || !node.text.includes(needle)) return;
+      const from = position + node.text.indexOf(needle);
+      range = { from, to: from + needle.length };
+    });
+    return range;
+  }
+
+  const requestTypes = (requests) => requests.map((request) => Object.keys(request)[0]);
+
+  it("inserts a deleted list again when undo restores it", () => {
+    const { requestGroups } = captureListRequests(
+      "<p>headline</p><ol><li><p>apple</p></li><li><p>banana</p></li></ol><p>footer</p>",
+      (editor) => {
+        editor.chain().focus()
+          .setTextSelection({ from: textRange(editor, "apple").from, to: textRange(editor, "banana").to })
+          .deleteSelection().run();
+        editor.commands.undo();
+      },
+    );
+    const undoRequests = requestGroups.at(-1);
+    expect(undoRequests[0]).toEqual({ insertText: { location: { index: 10 }, text: "apple\nbanana\n" } });
+    expect(undoRequests.at(-1)).toEqual({ createParagraphBullets: {
+      range: { startIndex: 10, endIndex: 23 },
+      bulletPreset: "NUMBERED_DECIMAL_ALPHA_ROMAN",
+    } });
+  });
+
+  it("restores the bullet of a lifted list item when undo joins it back", () => {
+    const { requestGroups } = captureListRequests(
+      "<ul><li><p>apple pie</p></li><li><p>banana split</p></li><li><p>cherry tart</p></li></ul>",
+      (editor) => {
+        editor.chain().focus().setTextSelection(textRange(editor, "banana").from).liftListItem("listItem").run();
+        editor.commands.undo();
+      },
+    );
+    const undoRequests = requestGroups.flat().slice(1);
+    expect(requestTypes(undoRequests)).toEqual([
+      "deleteParagraphBullets",
+      "updateParagraphStyle",
+      "createParagraphBullets",
+    ]);
+    expect(undoRequests.at(-1).createParagraphBullets).toEqual({
+      range: { startIndex: 1, endIndex: 36 },
+      bulletPreset: "BULLET_DISC_CIRCLE_SQUARE",
+    });
+  });
+
+  it("pushes a bullet list pasted at the end of a paragraph", () => {
+    const { requestGroups, doc } = captureListRequests("<p>apple</p><p>banana</p><p>cherry</p>", (editor) => {
+      editor.chain().focus().setTextSelection(textRange(editor, "banana").to).run();
+      editor.view.pasteHTML("<ul><li>pasteone</li><li>pastetwo</li></ul>");
+    });
+    expect(doc).toContain('paragraph("bananapasteone"), bulletList(listItem(paragraph("pastetwo")))');
+    const requests = requestGroups.flat();
+    expect(requests.find((request) => request.insertText)).toEqual(
+      { insertText: { location: { index: 7 }, text: "bananapasteone\npastetwo\n" } },
+    );
+    expect(requests.find((request) => request.deleteContentRange)).toEqual(
+      { deleteContentRange: { range: { startIndex: 7, endIndex: 14 } } },
+    );
+    expect(requests.at(-1)).toEqual({ createParagraphBullets: {
+      range: { startIndex: 22, endIndex: 31 },
+      bulletPreset: "BULLET_DISC_CIRCLE_SQUARE",
+    } });
+  });
+
+  it("indents restored nested list items with tabs before bulleting them", () => {
+    const { requestGroups } = captureListRequests(
+      "<p>headline</p><ul><li><p>apple</p><ul><li><p>nested</p></li></ul></li><li><p>cherry</p></li></ul><p>footer</p>",
+      (editor) => {
+        editor.chain().focus()
+          .setTextSelection({ from: textRange(editor, "apple").from, to: textRange(editor, "cherry").to })
+          .deleteSelection().run();
+        editor.commands.undo();
+      },
+    );
+    expect(requestGroups.at(-1).filter((request) => !request.updateTextStyle)).toEqual([
+      { insertText: { location: { index: 10 }, text: "apple\nnested\ncherry\n" } },
+      { deleteParagraphBullets: { range: { startIndex: 10, endIndex: 30 } } },
+      { updateParagraphStyle: {
+        range: { startIndex: 10, endIndex: 30 },
+        paragraphStyle: { indentStart: null, indentFirstLine: null },
+        fields: "indentStart,indentFirstLine",
+      } },
+      { insertText: { location: { index: 16 }, text: "\t" } },
+      { createParagraphBullets: {
+        range: { startIndex: 10, endIndex: 31 },
+        bulletPreset: "BULLET_DISC_CIRCLE_SQUARE",
+      } },
+    ]);
+  });
+
+  it("turns pasted multi-line text in a list item into one list item per line", () => {
+    const { requestGroups, doc } = captureListRequests(
+      "<ul><li><p>apple</p></li><li><p>banana</p></li></ul>",
+      (editor) => {
+        editor.chain().focus().setTextSelection(textRange(editor, "apple").to).run();
+        editor.view.pasteText("line one\nline two\nline three");
+      },
+    );
+    expect(doc).toContain(
+      'bulletList(listItem(paragraph("appleline one")), listItem(paragraph("line two")), listItem(paragraph("line three")), listItem(paragraph("banana")))',
+    );
+    expect(requestGroups.flat()).toEqual([
+      { insertText: { location: { index: 6 }, text: "line one\nline two\nline three" } },
+    ]);
+  });
+
+  it("keeps pasted multi-line text in a plain paragraph as paragraphs", () => {
+    const { doc } = captureListRequests("<p>apple</p>", (editor) => {
+      editor.chain().focus().setTextSelection(6).run();
+      editor.view.pasteText("one\ntwo");
+    });
+    expect(doc).toContain('paragraph("appleone"), paragraph("two")');
+  });
+});
+
+describe("text pull fixes", () => {
+  const LEADING_TEXT = "Lead";
+  const googleParagraphElement = (text, startIndex, textStyle = {}, paragraphStyle = {}) => ({
+    startIndex,
+    endIndex: startIndex + text.length + 1,
+    paragraph: {
+      paragraphStyle: { namedStyleType: "NORMAL_TEXT", ...paragraphStyle },
+      elements: [{
+        startIndex,
+        endIndex: startIndex + text.length + 1,
+        textRun: { content: `${text}\n`, textStyle },
+      }],
+    },
+  });
+  // The test DOM drops the tag of the first sanitized block, so the paragraph under test follows a plain one.
+  const googleDocumentAfterLead = (text, textStyle = {}, paragraphStyle = {}) => ({
+    body: {
+      content: [
+        googleParagraphElement(LEADING_TEXT, 1),
+        googleParagraphElement(text, LEADING_TEXT.length + 2, textStyle, paragraphStyle),
+      ],
+    },
+  });
+  const pulledParagraph = (...args) => googleDocumentToKindredHtml(googleDocumentAfterLead(...args))
+    .replace(`<p>${LEADING_TEXT}</p>`, "");
+
+  const withEditor = (content, act) => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content });
+    try {
+      return act(editor);
+    } finally {
+      editor.destroy();
+      element.remove();
+    }
+  };
+  const pullIntoEditor = (googleDocument) => withEditor("<p>old</p>", (editor) => {
+    setHtml(editor, googleDocumentToKindredHtml(googleDocument), { source: "google-docs-pull" });
+    return editor.state.doc.lastChild;
+  });
+  const compareWithEditorHtml = (googleDocument, editorHtml) => withEditor(editorHtml, (editor) =>
+    compareGoogleDocumentToEditorDoc(googleDocument, editor.state.doc));
+
+  it("keeps right alignment, which Google reports as END", () => {
+    const rightAligned = googleDocumentAfterLead("Right", {}, { alignment: "END" });
+    expect(pulledParagraph("Right", {}, { alignment: "END" })).toContain("text-align: right");
+    expect(pullIntoEditor(rightAligned).attrs.textAlign).toBe("right");
+    expect(compareWithEditorHtml(
+      rightAligned,
+      `<p>${LEADING_TEXT}</p><p style="text-align: right">Right</p>`,
+    ).matches).toBe(true);
+  });
+
+  it("keeps START alignment as the default", () => {
+    const paragraph = pullIntoEditor(googleDocumentAfterLead("Left", {}, { alignment: "START" }));
+    expect(paragraph.attrs.textAlign).not.toBe("right");
+  });
+
+  it("keeps bold when a font family is set", () => {
+    const bold = { bold: true, weightedFontFamily: { fontFamily: "Times New Roman", weight: 700 } };
+    expect(pulledParagraph("Both", bold)).toContain("<strong>Both</strong>");
+  });
+
+  describe("pushing bold with a font family", () => {
+    const captureStyleRequests = (act) => withEditor("<p>Apple pie</p>", (editor) => {
+      const transactions = [];
+      editor.on("transaction", ({ transaction }) => {
+        if (transaction.docChanged) transactions.push(transaction);
+      });
+      act(editor);
+      return transactions
+        .flatMap((transaction) => transactionToGoogleDocsBatchUpdateRequests(transaction, transaction.before))
+        .map((request) => request.updateTextStyle)
+        .filter(Boolean);
+    });
+
+    it("sends the bold weight with the font family so Google keeps the text bold", () => {
+      const styles = captureStyleRequests((editor) => {
+        editor.chain().setTextSelection({ from: 1, to: 6 }).toggleBold().setFontFamily("'Times New Roman', Times, serif").run();
+      });
+      expect(styles.find((style) => style.fields === "weightedFontFamily").textStyle.weightedFontFamily)
+        .toEqual({ fontFamily: "Times New Roman", weight: 700 });
+    });
+
+    it("does not send a weight for regular text", () => {
+      const styles = captureStyleRequests((editor) => {
+        editor.chain().setTextSelection({ from: 1, to: 6 }).setFontFamily("Georgia").run();
+      });
+      expect(styles[0].textStyle.weightedFontFamily).toEqual({ fontFamily: "Georgia" });
+    });
+  });
+
+  describe("whitespace", () => {
+    const pulledText = (text) => pullIntoEditor(googleDocumentAfterLead(text)).textContent;
+
+    it("keeps repeated spaces that google-docs-hast turns into space plus en-space", () => {
+      expect(pulledText("aa  bb")).toBe("aa  bb");
+      expect(pulledText("aa   bb")).toBe("aa   bb");
+      expect(pulledText("aa    bb")).toBe("aa    bb");
+    });
+
+    it("keeps tabs", () => {
+      expect(pulledText("aa\tbb")).toBe("aa\tbb");
+      expect(pulledText("a\t\tb")).toBe("a\t\tb");
+      expect(pulledText("a \tb")).toBe("a \tb");
+    });
+
+    it("keeps non-breaking spaces and single spaces unchanged", () => {
+      expect(pulledText("aa  bb")).toBe("aa  bb");
+      expect(pulledText("aa bb")).toBe("aa bb");
+    });
+
+    it("keeps repeated spaces in a block with a hard break", () => {
+      expect(pulledText("a  \u000bb")).toBe("a  b");
+    });
+
+    it("turns a Google vertical tab into a hard break", () => {
+      const pulled = pullIntoEditor(googleDocumentAfterLead("one\u000btwo\u000bthree"));
+      const childTypes = [];
+      pulled.forEach((child) => childTypes.push(child.type.name));
+      expect(childTypes).toEqual(["text", "hardBreak", "text", "hardBreak", "text"]);
+    });
+
+    it("matches an editor paragraph typed with repeated spaces and a tab", () => {
+      const editorHtml = `<p>${LEADING_TEXT}</p><p style="white-space: pre-wrap">aa  bb\tcc</p>`;
+      expect(compareWithEditorHtml(googleDocumentAfterLead("aa  bb\tcc"), editorHtml).matches).toBe(true);
+    });
+  });
+
+  describe("colors", () => {
+    const pushedGoogleColor = (command, field) => withEditor("<p>Apple pie</p>", (editor) => {
+      let transaction;
+      editor.on("transaction", ({ transaction: next }) => {
+        if (next.docChanged) transaction = next;
+      });
+      command(editor.chain().setTextSelection({ from: 1, to: 6 })).run();
+      const style = transactionToGoogleDocsBatchUpdateRequests(transaction, transaction.before)
+        .find((request) => request.updateTextStyle).updateTextStyle.textStyle;
+      return style[field];
+    });
+    const pulledChannels = (textStyle) => {
+      const match = /rgb\((\d+), (\d+), (\d+)\)/.exec(pulledParagraph("Apple", textStyle));
+      return match.slice(1, 4).map(Number);
+    };
+    const hexChannels = (hex) => [1, 3, 5].map((index) => parseInt(hex.slice(index, index + 2), 16));
+
+    it.each(["#0044cc", "#ff0000", "#008000", "#808080", "#435360"])("round-trips text color %s", (color) => {
+      const foregroundColor = pushedGoogleColor((chain) => chain.setColor(color), "foregroundColor");
+      expect(pulledChannels({ foregroundColor })).toEqual(hexChannels(color));
+    });
+
+    it.each(["#ffff00", "#ffeb3b", "#ff0000"])("round-trips highlight %s without washing it out", (color) => {
+      const backgroundColor = pushedGoogleColor((chain) => chain.toggleHighlight({ color }), "backgroundColor");
+      const expected = hexChannels(color);
+      pulledChannels({ backgroundColor }).forEach((channel, index) => {
+        expect(Math.abs(channel - expected[index])).toBeLessThanOrEqual(3);
+      });
+    });
+  });
+
+  describe("links", () => {
+    const linkStyle = {
+      link: { url: "https://example.com/a" },
+      underline: true,
+      foregroundColor: { color: { rgbColor: { red: 0.0667, green: 0.3333, blue: 0.8 } } },
+    };
+
+    it("does not add an underline to linked text, because Google underlines every link", () => {
+      const html = pulledParagraph("pie", linkStyle);
+      expect(html).toContain("<a ");
+      expect(html).not.toContain("<u>");
+    });
+
+    it("matches an editor link without an underline mark", () => {
+      const editorHtml = `<p>${LEADING_TEXT}</p><p><a href="https://example.com/a">pie</a></p>`;
+      expect(compareWithEditorHtml(googleDocumentAfterLead("pie", linkStyle), editorHtml).matches).toBe(true);
+    });
+
+    it("keeps other styles on linked text", () => {
+      const html = pulledParagraph("pie", { ...linkStyle, bold: true, italic: true });
+      expect(html).toContain("<strong>");
+      expect(html).toContain("<em>");
+      expect(html).not.toContain("<u>");
+    });
+
+    it("keeps an underline on text that is not linked", () => {
+      expect(pulledParagraph("plain", { underline: true })).toContain("<u>plain</u>");
+    });
+  });
+});
+
+describe("list pull and font cleanup", () => {
+  const bulletLevels = [0, 1].map((level) => ({
+    glyphSymbol: "●",
+    glyphFormat: `%${level}`,
+    indentStart: { magnitude: 36 * (level + 1), unit: "PT" },
+  }));
+  const googleListDocument = (items) => {
+    let index = 1;
+    return {
+      lists: { "kix.a": { listProperties: { nestingLevels: bulletLevels } } },
+      body: {
+        content: [{ endIndex: 1, sectionBreak: {} }, ...items.map(([nestingLevel, text]) => {
+          const startIndex = index;
+          index += text.length + 1;
+          return {
+            startIndex,
+            endIndex: index,
+            paragraph: {
+              paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+              bullet: { listId: "kix.a", ...(nestingLevel ? { nestingLevel } : {}) },
+              elements: [{ startIndex, endIndex: index, textRun: { content: `${text}\n`, textStyle: {} } }],
+            },
+          };
+        })],
+      },
+    };
+  };
+
+  const compareWithEditorHtml = (googleDocument, editorHtml) => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content: editorHtml });
+    try {
+      return compareGoogleDocumentToEditorDoc(googleDocument, editor.state.doc);
+    } finally {
+      editor.destroy();
+      element.remove();
+    }
+  };
+
+  const withEditor = (content, act) => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content });
+    try {
+      return act(editor);
+    } finally {
+      editor.destroy();
+      element.remove();
+    }
+  };
+
+  it("keeps a nested item after empty parent items in one list", () => {
+    const googleDocument = googleListDocument([[0, "banana"], [0, ""], [0, ""], [1, "cherry"], [0, "damson"]]);
+    expect(htmlToDoc(googleDocumentToKindredHtml(googleDocument)).content).toHaveLength(1);
+    const editorHtml = "<ul><li><p>banana</p></li><li><p></p></li><li><p></p><ul><li><p>cherry</p></li></ul></li><li><p>damson</p></li></ul>";
+    expect(compareWithEditorHtml(googleDocument, editorHtml).matches).toBe(true);
+  });
+
+  describe("explicit Arial", () => {
+    const fontFamiliesIn = (editor) => {
+      const families = [];
+      editor.state.doc.descendants((node) => {
+        node.marks.forEach((mark) => {
+          if (mark.type.name === "textStyle" && mark.attrs.fontFamily) families.push(mark.attrs.fontFamily);
+        });
+      });
+      return families;
+    };
+    const fontFamilyAfterSetting = (family) => withEditor("<p>Apple pie</p>", (editor) => {
+      editor.chain().setTextSelection({ from: 1, to: 6 }).setFontFamily(family).run();
+      return fontFamiliesIn(editor);
+    });
+
+    it.each(["Arial, Helvetica, sans-serif", "Arial", "'Arial', sans-serif"])("clears the font family when %s is chosen", (family) => {
+      expect(fontFamilyAfterSetting(family)).toEqual([]);
+    });
+
+    it("replaces another font family with the default when Arial is chosen", () => {
+      withEditor('<p><span style="font-family: Georgia, serif">Apple</span> pie</p>', (editor) => {
+        expect(fontFamiliesIn(editor)).toEqual(["Georgia, serif"]);
+        editor.chain().setTextSelection({ from: 1, to: 6 }).setFontFamily("Arial, Helvetica, sans-serif").run();
+        expect(fontFamiliesIn(editor)).toEqual([]);
+      });
+    });
+
+    it.each(["Georgia, serif", "'Arial Narrow', sans-serif", "'Times New Roman', Times, serif"])("keeps the font family %s", (family) => {
+      expect(fontFamilyAfterSetting(family)).toEqual([family]);
+    });
+
+    it.each([
+      '<p><span style="font-family: Arial, Helvetica, sans-serif">Apple</span> pie</p>',
+      "<p><span style=\"font-family: 'Arial'; color: #ff0000\">Apple</span> pie</p>",
+    ])("drops Arial from pasted or imported HTML %s", (html) => {
+      withEditor("<p>old</p>", (editor) => {
+        setHtml(editor, html);
+        expect(fontFamiliesIn(editor)).toEqual([]);
+      });
+    });
+
+    it("keeps other fonts in pasted or imported HTML", () => {
+      withEditor("<p>old</p>", (editor) => {
+        setHtml(editor, '<p><span style="font-family: Georgia, serif">Apple</span> pie</p>');
+        expect(fontFamiliesIn(editor)).toEqual(["Georgia, serif"]);
+      });
+    });
+  });
+
+  describe("color tolerance", () => {
+    const googleDocumentWithText = (text, textStyle) => ({
+      body: {
+        content: [{
+          startIndex: 1,
+          endIndex: text.length + 2,
+          paragraph: {
+            paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+            elements: [{ startIndex: 1, endIndex: text.length + 2, textRun: { content: `${text}
+`, textStyle } }],
+          },
+        }],
+      },
+    });
+    const editorDocWithHtml = (html) => withEditor(html, (editor) => editor.state.doc);
+    const googleColor = { color: { rgbColor: { red: 0.2, green: 0.5, blue: 0.7 } } };
+    const pulledChannels = (textStyle) => {
+      const html = googleDocumentToKindredHtml(googleDocumentWithText("Tint", textStyle));
+      return /rgb\((\d+), (\d+), (\d+)\)/.exec(html).slice(1, 4).map(Number);
+    };
+    const offsetBy = (channels, offsets) => `rgb(${channels.map((channel, index) => channel + offsets[index]).join(", ")})`;
+    const compareToEditorColor = (textStyle, editorHtml) => compareGoogleDocumentToEditorDoc(
+      googleDocumentWithText("Tint", textStyle),
+      editorDocWithHtml(editorHtml),
+    );
+    const textColorMismatches = (offsets) => {
+      const textStyle = { foregroundColor: googleColor };
+      const editorColor = offsetBy(pulledChannels(textStyle), offsets);
+      return compareToEditorColor(textStyle, `<p><span style="color: ${editorColor}">Tint</span></p>`).mismatchCount;
+    };
+    const highlightMismatches = (offsets) => {
+      const textStyle = { backgroundColor: googleColor };
+      const editorColor = offsetBy(pulledChannels(textStyle), offsets);
+      return compareToEditorColor(textStyle, `<p><mark style="background-color: ${editorColor}">Tint</mark></p>`).mismatchCount;
+    };
+
+    it("accepts the exact pulled color", () => {
+      expect(textColorMismatches([0, 0, 0])).toBe(0);
+    });
+
+    it.each([[3, 0, 0], [-3, 3, -3], [0, 0, 1]])("treats a text color %j levels off as equal", (...offsets) => {
+      expect(textColorMismatches(offsets)).toBe(0);
+    });
+
+    it.each([[3, 0, 0], [-3, 3, -3], [0, 0, 1]])("treats a highlight %j levels off as equal", (...offsets) => {
+      expect(highlightMismatches(offsets)).toBe(0);
+    });
+
+    it.each([[4, 0, 0], [0, -4, 0], [0, 0, 10]])("still reports a text color %j levels off", (...offsets) => {
+      expect(textColorMismatches(offsets)).toBe(1);
+    });
+
+    it("still reports a highlight 4 levels off", () => {
+      expect(highlightMismatches([0, 4, 0])).toBe(1);
+    });
+
+    it("still reports a clearly different color", () => {
+      const result = compareToEditorColor({ foregroundColor: googleColor }, '<p><span style="color: #ff0000">Tint</span></p>');
+      expect(result.mismatchCount).toBe(1);
+    });
+
+    it("still reports a color that only one side has", () => {
+      expect(compareToEditorColor({}, '<p><span style="color: #ff0000">Tint</span></p>').mismatchCount).toBe(1);
+      expect(compareToEditorColor({ foregroundColor: googleColor }, "<p>Tint</p>").mismatchCount).toBe(1);
+    });
+
+    it("still reports other differences next to a tolerated color", () => {
+      const textStyle = { foregroundColor: googleColor, bold: true };
+      const editorColor = offsetBy(pulledChannels(textStyle), [1, 1, 1]);
+      expect(compareToEditorColor(textStyle, `<p><span style="color: ${editorColor}">Tint</span></p>`).mismatchCount).toBe(1);
+    });
+  });
+});
+
+describe("list type and nesting fixes", () => {
+  const ORDERED = "NUMBERED_DECIMAL_ALPHA_ROMAN";
+  const BULLET = "BULLET_DISC_CIRCLE_SQUARE";
+  const indentReset = (range) => ({ updateParagraphStyle: {
+    range,
+    paragraphStyle: { indentStart: null, indentFirstLine: null },
+    fields: "indentStart,indentFirstLine",
+  } });
+  const tab = (index) => ({ insertText: { location: { index }, text: "\t" } });
+  const anchor = (index) => ({ insertText: { location: { index }, text: "\n" } });
+  const removeAnchor = (index) => ({ deleteContentRange: { range: { startIndex: index, endIndex: index + 1 } } });
+
+  function listRequests(content, act) {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({
+      element,
+      content,
+      googleDocsCompatibility: { disableTrailingNode: true, mergeAdjacentLists: () => true },
+    });
+    const transactions = [];
+    editor.on("transaction", (event) => {
+      transactions.push(...googleDocsTransactionsFromEditorEvent(event)
+        .map(({ transaction }) => transaction)
+        .filter((transaction) => transaction.docChanged));
+    });
+    const textStart = (text) => {
+      let start = null;
+      editor.state.doc.descendants((node, position) => {
+        if (node.isText && node.text === text) start = position + 1;
+      });
+      return start;
+    };
+    act(editor, textStart);
+    const requests = transactions.flatMap((transaction) =>
+      transactionToGoogleDocsBatchUpdateRequests(transaction, transaction.before));
+    const html = editor.getHTML();
+    editor.destroy();
+    element.remove();
+    return { requests, html };
+  }
+
+  it("keeps the nesting level when toggling the list type of a nested item", () => {
+    const { requests } = listRequests(
+      "<ol><li><p>apple</p><ol><li><p>banana</p></li></ol></li><li><p>cherry</p></li></ol>",
+      (editor, textStart) => {
+        editor.commands.setTextSelection(textStart("banana"));
+        editor.commands.toggleBulletList();
+      },
+    );
+
+    expect(requests).toEqual([
+      { deleteParagraphBullets: { range: { startIndex: 7, endIndex: 14 } } },
+      indentReset({ startIndex: 7, endIndex: 14 }),
+      tab(7),
+      anchor(7),
+      { createParagraphBullets: { range: { startIndex: 7, endIndex: 16 }, bulletPreset: BULLET } },
+      removeAnchor(7),
+    ]);
+  });
+
+  it("merges the Google lists around a paragraph converted into a list item", () => {
+    const { requests, html } = listRequests(
+      "<ol><li><p>apple</p></li></ol><p>divider</p><ol><li><p>banana</p></li><li><p>cherry</p></li></ol>",
+      (editor, textStart) => {
+        editor.commands.setTextSelection(textStart("divider"));
+        editor.commands.toggleOrderedList();
+      },
+    );
+
+    expect(html).toContain("<ol><li><p>apple</p></li><li><p>divider</p></li><li><p>banana</p></li><li><p>cherry</p></li></ol>");
+    expect(requests.slice(-2)).toEqual([
+      { deleteParagraphBullets: { range: { startIndex: 1, endIndex: 29 } } },
+      { createParagraphBullets: { range: { startIndex: 1, endIndex: 29 }, bulletPreset: ORDERED } },
+    ]);
+  });
+
+  it("merges the Google lists when the separator paragraph is deleted", () => {
+    const { requests, html } = listRequests(
+      "<ul><li><p>apple</p></li></ul><p></p><ul><li><p>banana</p></li></ul>",
+      (editor) => {
+        const separatorStart = editor.state.doc.child(0).nodeSize;
+        editor.view.dispatch(editor.state.tr.delete(separatorStart, separatorStart + 2));
+      },
+    );
+
+    expect(html).toContain("<ul><li><p>apple</p></li><li><p>banana</p></li></ul>");
+    expect(requests.slice(-3)).toEqual([
+      { deleteParagraphBullets: { range: { startIndex: 1, endIndex: 14 } } },
+      indentReset({ startIndex: 1, endIndex: 14 }),
+      { createParagraphBullets: { range: { startIndex: 1, endIndex: 14 }, bulletPreset: BULLET } },
+    ]);
+  });
+
+  it("rebuilds nested items as part of the same Google list when switching the list type", () => {
+    const { requests } = listRequests(
+      "<ul><li><p>apple</p><ul><li><p>banana</p></li><li><p>cherry</p></li></ul></li><li><p>damson</p></li></ul>",
+      (editor, textStart) => {
+        editor.commands.setTextSelection(textStart("apple"));
+        editor.commands.toggleOrderedList();
+      },
+    );
+
+    expect(requests).toEqual([
+      { deleteParagraphBullets: { range: { startIndex: 1, endIndex: 28 } } },
+      indentReset({ startIndex: 1, endIndex: 28 }),
+      tab(14),
+      tab(7),
+      { createParagraphBullets: { range: { startIndex: 1, endIndex: 30 }, bulletPreset: ORDERED } },
+      { deleteParagraphBullets: { range: { startIndex: 7, endIndex: 21 } } },
+      indentReset({ startIndex: 7, endIndex: 21 }),
+      tab(14),
+      tab(7),
+      anchor(7),
+      { createParagraphBullets: { range: { startIndex: 7, endIndex: 24 }, bulletPreset: BULLET } },
+      removeAnchor(7),
+    ]);
+  });
+
+  it("still switches a flat list with one delete and one create request", () => {
+    const { requests } = listRequests(
+      "<ul><li><p>apple</p></li><li><p>banana</p></li></ul>",
+      (editor, textStart) => {
+        editor.commands.setTextSelection(textStart("apple"));
+        editor.commands.toggleOrderedList();
+      },
+    );
+
+    expect(requests).toEqual([
+      { deleteParagraphBullets: { range: { startIndex: 1, endIndex: 14 } } },
+      { createParagraphBullets: { range: { startIndex: 1, endIndex: 14 }, bulletPreset: ORDERED } },
+    ]);
+  });
+});
+
+describe("list delete and join fixes", () => {
+  const APP_COMPATIBILITY = {
+    disableTrailingNode: true,
+    mergeAdjacentLists: () => true,
+    preserveInitialTableParagraph: () => true,
+    requireTableSeparatorParagraphs: () => true,
+  };
+  const PRESETS = { bulletList: "BULLET_DISC_CIRCLE_SQUARE", orderedList: "NUMBERED_DECIMAL_ALPHA_ROMAN" };
+
+  function recordEdit(content, act) {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content, googleDocsCompatibility: APP_COMPATIBILITY });
+    const initialDoc = editor.state.doc;
+    const transactions = [];
+    editor.on("transaction", ({ transaction }) => {
+      if (transaction.docChanged && !transaction.getMeta("skipGoogleDocsSync")) transactions.push(transaction);
+    });
+    act(editor);
+    const requestGroups = transactions.map((transaction) =>
+      transactionToGoogleDocsBatchUpdateRequests(transaction, transaction.before));
+    const finalDoc = editor.state.doc;
+    editor.destroy();
+    element.remove();
+    return { initialDoc, finalDoc, requestGroups, requests: requestGroups.flat() };
+  }
+
+  function textRange(editor, needle) {
+    let range = null;
+    editor.state.doc.descendants((node, position) => {
+      const offset = node.isText && !range ? node.text.indexOf(needle) : -1;
+      if (offset >= 0) range = { from: position + offset, to: position + offset + needle.length };
+    });
+    return range;
+  }
+
+  function pressBackspace(editor) {
+    return editor.view.someProp("handleKeyDown", (handler) =>
+      handler(editor.view, new KeyboardEvent("keydown", { key: "Backspace", keyCode: 8 })));
+  }
+
+  function deleteTextBetween(editor, fromNeedle, toNeedle) {
+    const from = textRange(editor, fromNeedle).from;
+    const to = textRange(editor, toNeedle).to;
+    editor.chain().focus().setTextSelection({ from, to }).deleteSelection().run();
+  }
+
+  function googleParagraphsOf(doc) {
+    const paragraphs = [];
+    doc.descendants((node, position) => {
+      if (node.type.name !== "paragraph") return;
+      const $position = doc.resolve(position);
+      const outermostList = [...Array($position.depth + 1).keys()]
+        .map((depth) => $position.node(depth))
+        .find((ancestor) => ancestor.type.name in PRESETS);
+      paragraphs.push({ text: node.textContent, bullet: outermostList ? PRESETS[outermostList.type.name] : null });
+    });
+    return paragraphs;
+  }
+
+  /**
+   * Models Google Docs paragraphs: index 1 is the first character, each paragraph style lives on its
+   * newline, the final newline cannot be deleted, and a merge keeps the style of the first or last paragraph.
+   */
+  function applyGoogleRequests(paragraphs, requests, mergeKeeps) {
+    const chars = paragraphs.flatMap(({ text, bullet }) => [...text].map((ch) => ({ ch })).concat({ ch: "\n", bullet }));
+    const newlineAtOrAfter = (at) => chars.findIndex((entry, index) => index >= at && entry.ch === "\n");
+    const newlinesOverlapping = (startIndex, endIndex) => {
+      const overlapping = [];
+      let paragraphStart = 0;
+      chars.forEach((entry, at) => {
+        if (entry.ch !== "\n") return;
+        if (paragraphStart < endIndex - 1 && at >= startIndex - 1) overlapping.push(at);
+        paragraphStart = at + 1;
+      });
+      return overlapping;
+    };
+    for (const request of requests) {
+      if (request.deleteContentRange) {
+        const { startIndex, endIndex } = request.deleteContentRange.range;
+        if (endIndex - 1 >= chars.length) throw new Error(`deleteContentRange ${startIndex}-${endIndex} removes the final newline`);
+        const firstBullet = chars[newlineAtOrAfter(startIndex - 1)].bullet;
+        const removesNewline = chars.slice(startIndex - 1, endIndex - 1).some((entry) => entry.ch === "\n");
+        chars.splice(startIndex - 1, endIndex - startIndex);
+        if (removesNewline && mergeKeeps === "first") chars[newlineAtOrAfter(startIndex - 1)].bullet = firstBullet;
+      } else if (request.insertText) {
+        const { location: { index }, text } = request.insertText;
+        const bullet = chars[newlineAtOrAfter(index - 1)].bullet;
+        chars.splice(index - 1, 0, ...[...text].map((ch) => (ch === "\n" ? { ch, bullet } : { ch })));
+      } else if (request.deleteParagraphBullets || request.createParagraphBullets) {
+        const { range } = request.deleteParagraphBullets || request.createParagraphBullets;
+        const bullet = request.createParagraphBullets?.bulletPreset ?? null;
+        newlinesOverlapping(range.startIndex, range.endIndex).forEach((at) => { chars[at].bullet = bullet; });
+      }
+    }
+    const result = [];
+    let text = "";
+    chars.forEach((entry) => {
+      if (entry.ch === "\n") {
+        result.push({ text, bullet: entry.bullet ?? null });
+        text = "";
+      } else {
+        text += entry.ch;
+      }
+    });
+    return result;
+  }
+
+  function expectGoogleToMatchEditor({ initialDoc, finalDoc, requestGroups }) {
+    for (const mergeKeeps of ["first", "last"]) {
+      const google = requestGroups.reduce(
+        (paragraphs, requests) => applyGoogleRequests(paragraphs, requests, mergeKeeps),
+        googleParagraphsOf(initialDoc),
+      );
+      expect(google, `merge keeps the ${mergeKeeps} paragraph`).toEqual(googleParagraphsOf(finalDoc));
+    }
+  }
+
+  it("leaves no trailing empty paragraph when backspace joins the last list item into the previous one", () => {
+    const edit = recordEdit("<ol><li><p>apple</p></li><li><p>banana</p></li></ol>", (editor) => {
+      editor.commands.setTextSelection(textRange(editor, "banana").from);
+      pressBackspace(editor);
+      pressBackspace(editor);
+    });
+    expect(edit.requestGroups).toHaveLength(2);
+    expectGoogleToMatchEditor(edit);
+  });
+
+  it("removes a deleted final paragraph together with the newline before it", () => {
+    const edit = recordEdit("<p>apple</p><p>banana</p>", (editor) => {
+      const { from, to } = textRange(editor, "banana");
+      editor.chain().focus().setTextSelection({ from: from - 1, to: to + 1 }).deleteSelection().run();
+    });
+    expect(edit.requests).toEqual([{ deleteContentRange: { range: { startIndex: 6, endIndex: 13 } } }]);
+    expectGoogleToMatchEditor(edit);
+  });
+
+  it("matches Google to the editor when a delete runs from a paragraph into a list item", () => {
+    const edit = recordEdit(
+      "<p>headline</p><ul><li><p>apple</p></li><li><p>banana</p></li><li><p>cherry</p></li></ul><p>footer</p>",
+      (editor) => deleteTextBetween(editor, "line", "banana"),
+    );
+    expect(edit.requests.length).toBeGreaterThan(0);
+    expectGoogleToMatchEditor(edit);
+  });
+
+  it("matches Google to the editor when a delete runs from a list item into a following paragraph", () => {
+    const edit = recordEdit(
+      "<p>headline</p><ul><li><p>apple</p></li><li><p>banana</p></li><li><p>cherry</p></li></ul><p>footer</p>",
+      (editor) => deleteTextBetween(editor, "anana", "oot"),
+    );
+    expect(edit.requests.length).toBeGreaterThan(0);
+    expectGoogleToMatchEditor(edit);
+  });
+
+  it("converts the items of the second list when a delete merges a bullet list and an ordered list", () => {
+    const edit = recordEdit(
+      "<ul><li><p>apple</p></li><li><p>banana</p></li></ul><p>middle</p><ol><li><p>cherry</p></li><li><p>damson</p></li></ol>",
+      (editor) => deleteTextBetween(editor, "nana", "herr"),
+    );
+    expect(googleParagraphsOf(edit.finalDoc).map(({ bullet }) => bullet)).toEqual(Array(3).fill(PRESETS.bulletList));
+    expectGoogleToMatchEditor(edit);
+  });
+
+  it("bullets a paragraph that backspace joins into the preceding list", () => {
+    const edit = recordEdit(
+      "<ul><li><p>Para one</p></li></ul><p>Para two</p><p>Para three</p>",
+      (editor) => {
+        editor.commands.setTextSelection(textRange(editor, "Para two").from);
+        editor.commands.joinBackward();
+      },
+    );
+    expect(edit.finalDoc.child(0).childCount).toBe(2);
+    expect(edit.requests.length).toBeGreaterThan(0);
+    expectGoogleToMatchEditor(edit);
+  });
+});
+
+describe("undo redo lift and join fixes", () => {
+  it("expects the merged list after backspace lifts a middle item and joins it back", () => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const events = [];
+    const editor = createKindredEditor({
+      element,
+      content: "<ol><li><p>apple</p></li><li><p>banana</p></li><li><p>cherry</p></li></ol><p>tail</p>",
+      googleDocsCompatibility: { disableTrailingNode: true, mergeAdjacentLists: () => true },
+      onTransaction: (event) => events.push(event),
+    });
+    const backspace = () => editor.view.someProp("handleKeyDown", (handler) =>
+      handler(editor.view, new KeyboardEvent("keydown", { key: "Backspace", keyCode: 8 })));
+    let bananaStart = null;
+    editor.state.doc.descendants((node, position) => {
+      if (node.isText && node.text === "banana") bananaStart = position;
+    });
+    editor.commands.setTextSelection(bananaStart);
+    backspace();
+    events.length = 0;
+    backspace();
+
+    const [{ transaction, expectedDoc }] = googleDocsTransactionsFromEditorEvent(events[0]);
+    const blockTypes = (doc) => doc.content.content.map((node) => node.type.name);
+    expect(blockTypes(transaction.doc)).toEqual(["orderedList", "orderedList", "paragraph"]);
+    expect(blockTypes(expectedDoc)).toEqual(["orderedList", "paragraph"]);
+    expect(expectedDoc.eq(editor.state.doc)).toBe(true);
+    editor.destroy();
+    element.remove();
+  });
+
+  it("removes the bullet that a paragraph inserted before a list inherits in Google Docs", () => {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({ element, content: "<p>head</p><ol><li><p>cherry</p></li></ol>" });
+    const { paragraph } = editor.schema.nodes;
+    const transaction = editor.state.tr.insert(6, paragraph.create(null, editor.schema.text("banana")));
+
+    expect(transactionToGoogleDocsBatchUpdateRequests(transaction, editor.state.doc)).toEqual([
+      { insertText: { location: { index: 6 }, text: "banana\n" } },
+      { deleteParagraphBullets: { range: { startIndex: 6, endIndex: 13 } } },
+    ]);
+    editor.destroy();
+    element.remove();
+  });
+});
+
+describe("list nesting pull fixes", () => {
+  const glyphLevels = (glyph) => [0, 1].map((level) => ({
+    ...glyph,
+    indentStart: { magnitude: 36 * (level + 1), unit: "PT" },
+  }));
+  const lists = {
+    "kix.ordered": { listProperties: { nestingLevels: glyphLevels({ glyphType: "DECIMAL", glyphFormat: "%0.", startNumber: 1 }) } },
+    "kix.bullet": { listProperties: { nestingLevels: glyphLevels({ glyphSymbol: "●", glyphFormat: "%0" }) } },
+  };
+  const googleListDocument = (items) => {
+    let index = 1;
+    return {
+      lists,
+      body: {
+        content: [{ endIndex: 1, sectionBreak: {} }, ...items.map(([listId, nestingLevel, text]) => {
+          const startIndex = index;
+          index += text.length + 1;
+          return {
+            startIndex,
+            endIndex: index,
+            paragraph: {
+              paragraphStyle: { namedStyleType: "NORMAL_TEXT" },
+              ...(listId ? { bullet: { listId, ...(nestingLevel ? { nestingLevel } : {}) } } : {}),
+              elements: [{ startIndex, endIndex: index, textRun: { content: `${text}\n`, textStyle: {} } }],
+            },
+          };
+        })],
+      },
+    };
+  };
+  const pulledListHtml = (items) => unified().use(rehypeStringify)
+    .stringify(toHast(joinListsAroundNestedLists(googleListDocument(items))))
+    .replace(/ (class|list-style-type)="[^"]*"/g, "")
+    .replaceAll("\n", "");
+
+  it("keeps the next top-level item in the list after a nested list of another type", () => {
+    expect(pulledListHtml([
+      ["kix.ordered", 0, "apple"],
+      ["kix.bullet", 1, "banana"],
+      ["kix.ordered", 0, "cherry"],
+    ])).toBe("<ol><li>apple<ul><li>banana</li></ul></li><li>cherry</li></ol>");
+  });
+
+  it("keeps following top-level items in the list too", () => {
+    expect(pulledListHtml([
+      ["kix.bullet", 0, "apple"],
+      ["kix.ordered", 1, "banana"],
+      ["kix.bullet", 0, "cherry"],
+      ["kix.bullet", 0, "damson"],
+    ])).toBe("<ul><li>apple<ol><li>banana</li></ol></li><li>cherry</li><li>damson</li></ul>");
+  });
+
+  it("keeps separate top-level Google lists separate", () => {
+    expect(pulledListHtml([
+      ["kix.ordered", 0, "apple"],
+      ["kix.bullet", 0, "banana"],
+      ["kix.ordered", 0, "cherry"],
+    ])).toBe("<ol><li>apple</li></ol><ul><li>banana</li></ul><ol><li>cherry</li></ol>");
+  });
+
+  it("does not change documents where nested items share their parent's Google list", () => {
+    const document = googleListDocument([
+      ["kix.ordered", 0, "apple"],
+      ["kix.ordered", 1, "banana"],
+      ["kix.ordered", 0, "cherry"],
+    ]);
+    expect(joinListsAroundNestedLists(document)).toBe(document);
+  });
+
+  it("pulls a document with a nested list of another type as one list", () => {
+    const html = googleDocumentToKindredHtml(googleListDocument([
+      ["kix.ordered", 0, "apple"],
+      ["kix.bullet", 1, "banana"],
+      ["kix.ordered", 0, "cherry"],
+    ]));
+    expect(htmlToDoc(html).content).toHaveLength(1);
+  });
+});
+
+describe("list nesting push fixes", () => {
+  const ORDERED = "NUMBERED_DECIMAL_ALPHA_ROMAN";
+  const BULLET = "BULLET_DISC_CIRCLE_SQUARE";
+
+  function syncedRequests(content, act) {
+    const element = document.createElement("div");
+    document.body.append(element);
+    const editor = createKindredEditor({
+      element,
+      content,
+      googleDocsCompatibility: { disableTrailingNode: true, mergeAdjacentLists: () => true },
+    });
+    const transactions = [];
+    editor.on("transaction", (event) => {
+      transactions.push(...googleDocsTransactionsFromEditorEvent(event)
+        .map(({ transaction }) => transaction)
+        .filter((transaction) => transaction.docChanged && !transaction.getMeta("skipGoogleDocsSync")));
+    });
+    act(editor);
+    const requests = transactions.flatMap((transaction) =>
+      transactionToGoogleDocsBatchUpdateRequests(transaction, transaction.before));
+    editor.destroy();
+    element.remove();
+    return requests;
+  }
+
+  it("anchors a nested bullet run with a temporary empty paragraph", () => {
+    const requests = syncedRequests(
+      "<ul><li><p>apple</p><ol><li><p>banana</p></li></ol></li><li><p>cherry</p></li></ul>",
+      (editor) => {
+        let start = null;
+        editor.state.doc.descendants((node, position) => {
+          if (node.isText && node.text === "banana") start = position + 1;
+        });
+        editor.commands.setTextSelection(start);
+        editor.commands.toggleBulletList();
+      },
+    );
+
+    expect(requests.map((request) => Object.keys(request)[0])).toEqual([
+      "deleteParagraphBullets",
+      "updateParagraphStyle",
+      "insertText",
+      "insertText",
+      "createParagraphBullets",
+      "deleteContentRange",
+    ]);
+    expect(requests.at(-3)).toEqual({ insertText: { location: { index: 7 }, text: "\n" } });
+    expect(requests.at(-2).createParagraphBullets).toEqual({
+      range: { startIndex: 7, endIndex: 16 },
+      bulletPreset: BULLET,
+    });
+    expect(requests.at(-1)).toEqual({ deleteContentRange: { range: { startIndex: 7, endIndex: 8 } } });
+  });
+
+  it("does not anchor a run that starts at the first level", () => {
+    const requests = syncedRequests(
+      "<ul><li><p>apple</p></li><li><p>banana</p></li></ul>",
+      (editor) => {
+        editor.commands.setTextSelection(2);
+        editor.commands.toggleOrderedList();
+      },
+    );
+
+    expect(requests).toEqual([
+      { deleteParagraphBullets: { range: { startIndex: 1, endIndex: 14 } } },
+      { createParagraphBullets: { range: { startIndex: 1, endIndex: 14 }, bulletPreset: ORDERED } },
+    ]);
+  });
+
+  it("rebuilds one Google list when the paragraph between two lists is removed", () => {
+    const requests = syncedRequests(
+      "<ul><li><p>apple</p></li></ul><p></p><ul><li><p>banana</p></li></ul>",
+      (editor) => {
+        const separatorStart = editor.state.doc.child(0).nodeSize;
+        editor.view.dispatch(editor.state.tr.delete(separatorStart, separatorStart + 2));
+      },
+    );
+
+    expect(requests).toEqual([
+      { deleteContentRange: { range: { startIndex: 7, endIndex: 8 } } },
+      { deleteParagraphBullets: { range: { startIndex: 1, endIndex: 14 } } },
+      { createParagraphBullets: { range: { startIndex: 1, endIndex: 14 }, bulletPreset: BULLET } },
+    ]);
   });
 });

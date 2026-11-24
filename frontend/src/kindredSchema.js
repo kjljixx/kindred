@@ -9,6 +9,7 @@ import { TextAlign } from "@tiptap/extension-text-align";
 import { TextStyle } from "@tiptap/extension-text-style";
 import Color from "@tiptap/extension-color";
 import FontFamily from "@tiptap/extension-font-family";
+import { fontNameFromCssValue } from "./fontCatalog.js";
 import { Table, TableRow, TableCell, TableHeader } from "@tiptap/extension-table";
 import { BulletList, OrderedList, ListItem } from "@tiptap/extension-list";
 
@@ -21,6 +22,35 @@ function safeImageSrc(value) {
   const src = String(value || "").trim();
   return /^(https?:|data:image\/|kindred-image:assets\/)/i.test(src) ? src : null;
 }
+
+const isGoogleDocsDefaultFont = (family) => fontNameFromCssValue(family).toLowerCase() === "arial";
+
+const KindredFontFamily = FontFamily.extend({
+  addGlobalAttributes() {
+    return this.parent().map((group) => {
+      const { fontFamily } = group.attributes;
+      return {
+        ...group,
+        attributes: {
+          fontFamily: {
+            ...fontFamily,
+            parseHTML: (element) => {
+              const family = fontFamily.parseHTML(element);
+              return isGoogleDocsDefaultFont(family) ? null : family;
+            },
+          },
+        },
+      };
+    });
+  },
+  addCommands() {
+    const { setFontFamily, unsetFontFamily } = this.parent();
+    return {
+      setFontFamily: (family) => (isGoogleDocsDefaultFont(family) ? unsetFontFamily() : setFontFamily(family)),
+      unsetFontFamily,
+    };
+  },
+});
 
 const Highlight = Mark.create({
   name: "highlight",
@@ -494,7 +524,7 @@ export function kindredContentExtensions({
     TextStyle,
     Color,
     FontSize,
-    FontFamily,
+    KindredFontFamily,
     TextAlign.configure({ types: ["paragraph"] }),
   ];
 }
