@@ -121,9 +121,7 @@ def complete_chat(
       kwargs["reasoning"] = {"effort": resolved, "summary": "auto"}
       request_summary = "auto"
 
-  kwargs["tools"] = [{
-    "type": "web_search_preview"
-  }]
+  kwargs["tools"] = [{"type": _web_search_tool_type(kwargs["model"])}]
 
   response = _responses_streamed_final(kwargs)
   _log_full_response(
@@ -144,13 +142,26 @@ def complete_chat(
   return _responses_output_text(response)
 
 
+def _web_search_tool_type(model: str) -> str:
+  """ChatGPT's backend rejects the legacy web_search_preview tool type."""
+  return "web_search" if model.startswith("chatgpt/") else "web_search_preview"
+
+
+def _responses_stream(kwargs: dict[str, Any]) -> Any:
+  """Open a streaming litellm.responses call; ChatGPT requires both stream=True and a list input."""
+  input_payload = kwargs["input"]
+  if isinstance(input_payload, str):
+    input_payload = [{"role": "user", "content": input_payload}]
+  return litellm.responses(**{**kwargs, "input": input_payload, "stream": True})
+
+
 def _responses_streamed_final(kwargs: dict[str, Any]) -> Any:
   """Run litellm.responses with streaming (required by ChatGPT) and return the completed response."""
   final_response: Any = None
   event_count = 0
-  for event in litellm.responses(**kwargs, stream=True):
+  for event in _responses_stream(kwargs):
     event_count += 1
-    if str(_field(event, "type") or "").lower() == "response.completed":
+    if "completed" in str(_field(event, "type") or "").lower():
       final_response = _field(event, "response")
   if final_response is None:
     print(
@@ -315,9 +326,7 @@ def reflect_chat(
       kwargs["reasoning"] = {"effort": resolved, "summary": "auto"}
       request_summary = "auto"
 
-  kwargs["tools"] = [{
-    "type": "web_search_preview"
-  }]
+  kwargs["tools"] = [{"type": _web_search_tool_type(kwargs["model"])}]
 
   response = _responses_streamed_final(kwargs)
   _log_full_response(
@@ -404,7 +413,7 @@ def reflect_chat_stream(
   event_counts: Counter[str] = Counter()
 
   final_response: Any = None
-  for event in litellm.responses(**kwargs):
+  for event in _responses_stream(kwargs):
     now = time.perf_counter()
     if t_first_event is None:
       t_first_event = now
