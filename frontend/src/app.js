@@ -848,6 +848,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       deleteTextOnlyAcrossTableBoundaries: () => CONFIG.googleDocs.compatibility.deleteTextOnlyAcrossTableBoundaries,
       pasteParagraphsAsListItems: () => CONFIG.googleDocs.compatibility.pasteParagraphsAsListItems,
       splitMultiParagraphListItems: () => CONFIG.googleDocs.compatibility.splitMultiParagraphListItems,
+      matchNestedListTypeToParent: () => CONFIG.googleDocs.compatibility.matchNestedListTypeToParent,
     },
     onTransaction: (event) => {
       let queuedTransaction = false;

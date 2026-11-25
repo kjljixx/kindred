@@ -5,7 +5,7 @@ import rehypeStringify from "rehype-stringify";
 import { blockToHtml, htmlToDoc, normalizeDoc } from "./kindredSchema.js";
 import { EditorState } from "@tiptap/pm/state";
 import { debugEvent } from "./debug.js";
-import { invertColorForRoundTrip, invertStyleDeclaration, parseColor } from "./colorInvert.js";
+import { invertColor, invertColorForRoundTrip, invertStyleDeclaration, parseColor } from "./colorInvert.js";
 
 export function googleDocumentIdFromUrl(value) {
   const match = /^https:\/\/docs\.google\.com\/document\/d\/([a-zA-Z0-9_-]+)/.exec(
@@ -95,11 +95,60 @@ function restoreGoogleLineBreaks(source) {
   });
 }
 
+const GOOGLE_ALIGNMENT_TO_EDITOR_CSS = { CENTER: "center", END: "right", JUSTIFIED: "justify" };
+
+function bulletParagraphs(value, paragraphs = []) {
+  if (Array.isArray(value)) {
+    value.forEach((item) => bulletParagraphs(item, paragraphs));
+  } else if (value && typeof value === "object") {
+    if (value.paragraph?.bullet) paragraphs.push(value.paragraph);
+    Object.values(value).forEach((item) => bulletParagraphs(item, paragraphs));
+  }
+  return paragraphs;
+}
+
+/** google-docs-hast drops the paragraph style of bullet paragraphs, so the alignment of list items is restored from the Google document. */
+function restoreListItemAlignments(source, document) {
+  const paragraphs = bulletParagraphs(document);
+  const items = [...source.body.querySelectorAll("li")];
+  if (paragraphs.length !== items.length) {
+    debugEvent("gdocsSync", "list-item-alignment-skipped", { bulletParagraphs: paragraphs.length, listItems: items.length });
+    return;
+  }
+  let restoredCount = 0;
+  items.forEach((item, index) => {
+    const alignment = GOOGLE_ALIGNMENT_TO_EDITOR_CSS[paragraphs[index].paragraphStyle?.alignment];
+    const content = [...item.childNodes].filter((node, position, nodes) =>
+      !nodes.slice(0, position + 1).some((earlier) => earlier.nodeType === 1 && earlier.matches("ul, ol")));
+    if (!alignment || !content.length) return;
+    const paragraph = source.createElement("p");
+    paragraph.style.textAlign = alignment;
+    content[0].before(paragraph);
+    paragraph.append(...content);
+    restoredCount += 1;
+  });
+  if (restoredCount) debugEvent("gdocsSync", "list-item-alignments-restored", { restoredCount });
+}
+
 function giveNestedOnlyListItemsAParagraph(source) {
   source.body.querySelectorAll("li").forEach((item) => {
     if (!item.firstElementChild?.matches("ul, ol") || item.firstChild !== item.firstElementChild) return;
     item.prepend(source.createElement("p"));
   });
+}
+
+function matchNestedListTagsToOutermostList(source) {
+  let changedCount = 0;
+  source.body.querySelectorAll("li > ul, li > ol").forEach((nestedList) => {
+    const outerTag = nestedList.parentElement.parentElement.tagName;
+    if (nestedList.tagName === outerTag) return;
+    const replacement = source.createElement(outerTag);
+    for (const attribute of nestedList.attributes) replacement.setAttribute(attribute.name, attribute.value);
+    replacement.append(...nestedList.childNodes);
+    nestedList.replaceWith(replacement);
+    changedCount += 1;
+  });
+  if (changedCount) debugEvent("gdocsSync", "nested-list-types-matched-to-parent", { changedCount });
 }
 
 function preserveWhitespaceRuns(root) {
@@ -109,6 +158,17 @@ function preserveWhitespaceRuns(root) {
   });
 }
 
+const GOOGLE_DOCS_DEFAULT_LINK_COLOR = [17, 85, 204];
+
+/** Google reports its default link blue on every link; any other color was chosen by the author. */
+function chosenGoogleLinkColor(textStyle) {
+  const rgbColor = textStyle.foregroundColor?.color?.rgbColor;
+  if (!rgbColor) return null;
+  const channels = [rgbColor.red, rgbColor.green, rgbColor.blue].map((channel) => Math.round((channel ?? 0) * 255));
+  if (channels.every((channel, index) => channel === GOOGLE_DOCS_DEFAULT_LINK_COLOR[index])) return null;
+  return invertColor(`rgb(${channels.join(", ")})`);
+}
+
 function restoreLinkedGoogleTextStyles(source, document) {
   const styles = linkedGoogleTextStyles(document);
   source.body.querySelectorAll("a").forEach((link, index) => {
@@ -116,6 +176,8 @@ function restoreLinkedGoogleTextStyles(source, document) {
     if (!textStyle) return;
 
     const css = {};
+    const color = chosenGoogleLinkColor(textStyle);
+    if (color) css.color = color;
     if (textStyle.fontSize) {
       css.fontSize = `${textStyle.fontSize.magnitude}${String(textStyle.fontSize.unit).toLowerCase()}`;
     }
@@ -151,11 +213,51 @@ function restoreLinkedGoogleTextStyles(source, document) {
 }
 
 /**
+ * google-docs-hast keeps a level-0 item in the open list when the nested item before it has the same Google list id,
+ * even if that id differs from the open list's. Such an item and the rest of its Google list get a list id of their own.
+ */
+function separateTopLevelListsSharedWithNestedItems(document) {
+  const content = document.body?.content;
+  if (!content) return document;
+  const lists = { ...document.lists };
+  let separatedCount = 0;
+  let openListId = null;
+  let previousListId = null;
+  let previousNestingLevel = 0;
+  let separation = null;
+  const separated = content.map((element) => {
+    const bullet = element.paragraph?.bullet;
+    if (!bullet) {
+      openListId = null;
+      previousListId = null;
+      separation = null;
+      return element;
+    }
+    const nestingLevel = bullet.nestingLevel ?? 0;
+    const sharesNestedItemList = !nestingLevel && previousNestingLevel && previousListId === bullet.listId;
+    if (sharesNestedItemList && openListId !== null && openListId !== bullet.listId && separation?.from !== bullet.listId) {
+      separation = { from: bullet.listId, to: `${bullet.listId}+separate` };
+      lists[separation.to] = lists[bullet.listId];
+      separatedCount += 1;
+    }
+    previousListId = bullet.listId;
+    previousNestingLevel = nestingLevel;
+    if (!nestingLevel) openListId = bullet.listId;
+    if (separation?.from !== bullet.listId) return element;
+    return { ...element, paragraph: { ...element.paragraph, bullet: { ...bullet, listId: separation.to } } };
+  });
+  if (!separatedCount) return document;
+  debugEvent("gdocsSync", "separated-lists-sharing-nested-items", { separatedCount });
+  return { ...document, lists, body: { ...document.body, content: separated } };
+}
+
+/**
  * google-docs-hast starts a new top-level list when a level-0 item follows an item of another Google list.
  * That happens after a nested item whose list type differs from its parent's, so such items are moved
  * onto one synthetic list that keeps each item's own glyphs.
  */
-export function joinListsAroundNestedLists(document) {
+export function joinListsAroundNestedLists(source) {
+  const document = separateTopLevelListsSharedWithNestedItems(source);
   const content = document.body?.content;
   if (!content) return document;
   const lists = { ...document.lists };
@@ -244,10 +346,12 @@ export function googleDocumentToKindredHtml(document) {
   removeCellListSentinels(source);
   invertGoogleDocumentColors(source);
   normalizeGoogleParagraphAlignment(source);
+  restoreListItemAlignments(source, document);
   restoreGoogleRepeatedSpaces(source);
   restoreGoogleLineBreaks(source);
   restoreLinkedGoogleTextStyles(source, document);
   giveNestedOnlyListItemsAParagraph(source);
+  matchNestedListTagsToOutermostList(source);
   addEditorFontFallback(source);
   source.body.querySelectorAll("h1, h2, h3, h4, h5, h6").forEach((heading) => {
     const paragraph = source.createElement("p");
@@ -275,7 +379,7 @@ export function googleDocumentToKindredHtml(document) {
   preserveWhitespaceRuns(source.body);
   const documentJson = htmlToDoc(DOMPurify.sanitize(source.body.innerHTML));
   const html = documentJson.content.map((block) => blockToHtml(block)).join("") || "<p></p>";
-  if (!/\t| {2}/.test(html)) return html;
+  if (!/\t| (?:<[^>]*>)* /.test(html)) return html;
   const output = new DOMParser().parseFromString(html, "text/html");
   preserveWhitespaceRuns(output.body);
   return output.body.innerHTML;
@@ -311,8 +415,11 @@ function mergeAdjacentText(nodes, node) {
   return nodes;
 }
 
-/** Hides differences that Google Docs and the pull introduce on their own: edge whitespace encodings, font size units, font fallbacks, the default font. */
-export function comparableNode(node) {
+/** Hides differences that Google Docs and the pull introduce on their own: edge whitespace encodings, font size units, font fallbacks, the default font, explicit left alignment (Google's default). */
+export function comparableNode(source) {
+  const node = source.type === "paragraph" && source.attrs?.textAlign === "left"
+    ? { ...source, attrs: { ...source.attrs, textAlign: null } }
+    : source;
   if (node.type === "text") return { ...node, marks: comparableMarks(node.marks) };
   if (!node.content) return node;
   const content = node.content.map(comparableNode).reduce(mergeAdjacentText, []);
@@ -578,10 +685,12 @@ export function filterGoogleDocsTransactionSteps(transaction, positionMap) {
       json.from < json.to &&
       !json.slice?.content?.length;
     if (!isDeleteOnlyReplace) return true;
-    const stepDocument = transaction.docs?.[transaction.steps.indexOf(step)];
+    const stepIndex = transaction.steps.indexOf(step);
+    const stepDocument = transaction.docs?.[stepIndex];
     if (stepDocument && isAdjacentListJoin(stepDocument, json)) return true;
-    const mappedStart = positionMap.mapPosition(json.from);
-    const mappedEnd = positionMap.mapPosition(json.to);
+    const stepPositionMap = stepIndex > 0 && stepDocument ? buildProseMirrorToGoogleDocsPositionMap(stepDocument) : positionMap;
+    const mappedStart = stepPositionMap.mapPosition(json.from);
+    const mappedEnd = stepPositionMap.mapPosition(json.to);
     if (mappedStart < mappedEnd) return true;
     debugEvent("gdocsSync", "transaction-path", {
       branch: "skipped-empty-delete",
@@ -612,6 +721,35 @@ function isEntirelyBold(doc, from, to) {
     else hasPlain = true;
   });
   return hasBold && !hasPlain;
+}
+
+function isPartlyBold(doc, from, to) {
+  let hasBold = false;
+  let hasPlain = false;
+  doc.nodesBetween(from, to, (node) => {
+    if (!node.isText) return;
+    if (node.marks.some((mark) => mark.type.name === "bold")) hasBold = true;
+    else hasPlain = true;
+  });
+  return hasBold && hasPlain;
+}
+
+/** Google keeps bold as the weight of the font family, so a family set over partly bold text needs the weight chosen per text run. */
+function perRunFontFamilyRequests(nextDoc, json, existingTextStyle) {
+  const positionMap = buildProseMirrorToGoogleDocsPositionMap(nextDoc);
+  const requests = [];
+  nextDoc.nodesBetween(json.from, json.to, (node, position) => {
+    if (!node.isText) return;
+    const startIndex = positionMap.mapPosition(Math.max(position, json.from));
+    const endIndex = positionMap.mapPosition(Math.min(position + node.nodeSize, json.to));
+    if (startIndex >= endIndex) return;
+    const bold = node.marks.some((mark) => mark.type.name === "bold");
+    requests.push({ updateTextStyle: {
+      range: { startIndex, endIndex },
+      ...googleTextStyleForMark(json.mark, true, existingTextStyle, bold),
+    } });
+  });
+  return requests;
 }
 
 function googleTextStyleForMark(mark, enabled = true, existingMark = null, bold = false) {
@@ -775,6 +913,74 @@ function hasAlignedParagraph(document, from, to) {
   return aligned;
 }
 
+function alignmentOf(node) {
+  return node?.type.name === "paragraph" ? googleParagraphAlignment[node.attrs.textAlign] || "START" : "START";
+}
+
+/** Google gives paragraphs created by an insertion the alignment of the paragraph it was inserted into; the editor decides its own. */
+function insertedParagraphAlignmentRequests(nextDoc, from, to, inheritedAlignment) {
+  const positionMap = buildProseMirrorToGoogleDocsPositionMap(nextDoc);
+  return paragraphAlignmentStyleRequests(nextDoc, positionMap, from, to)
+    .filter(({ updateParagraphStyle }) => updateParagraphStyle.paragraphStyle.alignment !== inheritedAlignment);
+}
+
+function insertedTextRangeStyleRequests(nextDoc, from, to) {
+  return documentTextStyleRequests(nextDoc, buildProseMirrorToGoogleDocsPositionMap(nextDoc), from, to, true);
+}
+
+/** Google styles inserted text like the text beside it, so plain text next to marked text must be restyled explicitly. */
+function neighbourAwareTextStyleRequests(nextDoc, from, to) {
+  const hasMarks = (node) => node?.isText && node.marks.length > 0;
+  const edgeText = (node, edge) => (node?.isText ? node : node?.[edge]);
+  let insertedMarked = false;
+  nextDoc.nodesBetween(from, to, (node) => {
+    insertedMarked ||= hasMarks(node);
+    return !insertedMarked;
+  });
+  const neighbourMarked = hasMarks(edgeText(nextDoc.resolve(from).nodeBefore, "lastChild"))
+    || hasMarks(edgeText(nextDoc.resolve(to).nodeAfter, "firstChild"));
+  return insertedMarked || neighbourMarked ? insertedTextRangeStyleRequests(nextDoc, from, to) : [];
+}
+
+/** Google replaces the color of text that receives a link with the link color, so the editor's colors are sent again after the link. */
+function linkedTextColorRequests(nextDoc, from, to) {
+  const positionMap = buildProseMirrorToGoogleDocsPositionMap(nextDoc);
+  const requests = [];
+  nextDoc.nodesBetween(from, to, (node, position) => {
+    if (!node.isText) return;
+    const color = node.marks.find((mark) => mark.type.name === "textStyle")?.attrs.color;
+    const foregroundColor = color && cssColorToGoogleColor(color);
+    const startIndex = positionMap.mapPosition(Math.max(position, from));
+    const endIndex = positionMap.mapPosition(Math.min(position + node.nodeSize, to));
+    if (!foregroundColor || startIndex >= endIndex) return;
+    requests.push({ updateTextStyle: {
+      range: { startIndex, endIndex },
+      textStyle: { foregroundColor },
+      fields: "foregroundColor",
+    } });
+  });
+  return requests;
+}
+
+/** Google also drops the color and underline of text that loses its link and mixes up neighbouring runs, so a range with either mark gets the editor's complete style for every text run. */
+function unlinkedTextStyleRequests(nextDoc, from, to) {
+  const positionMap = buildProseMirrorToGoogleDocsPositionMap(nextDoc);
+  const runs = [];
+  nextDoc.nodesBetween(from, to, (node, position) => {
+    if (!node.isText) return;
+    const startIndex = positionMap.mapPosition(Math.max(position, from));
+    const endIndex = positionMap.mapPosition(Math.min(position + node.nodeSize, to));
+    if (startIndex < endIndex) runs.push({ startIndex, endIndex, marks: node.marks });
+  });
+  const hasLinkLostStyle = runs.some(({ marks }) => marks.some((mark) => (
+    mark.type.name === "underline" || (mark.type.name === "textStyle" && mark.attrs.color)
+  )));
+  if (!hasLinkLostStyle) return [];
+  return runs.map(({ startIndex, endIndex, marks }) => (
+    completeGoogleTextStyleRequest(startIndex, endIndex, marks.map((mark) => mark.toJSON()))
+  ));
+}
+
 const graphemeSegmenter = new Intl.Segmenter();
 
 function graphemeClusterAroundPosition(document, position) {
@@ -789,6 +995,35 @@ function graphemeClusterAroundPosition(document, position) {
     }
   }
   return null;
+}
+
+/** Google rejects ranges that split a grapheme cluster, so the clusters cut by a deletion or replacement are rewritten whole. */
+function graphemeAlignedEdit(document, from, to) {
+  const startCluster = graphemeClusterAroundPosition(document, from);
+  const endCluster = graphemeClusterAroundPosition(document, to);
+  if (!startCluster && !endCluster) return null;
+  return {
+    from: startCluster?.from ?? from,
+    to: endCluster?.to ?? to,
+    prefix: startCluster ? startCluster.segment.slice(0, startCluster.offset - startCluster.startOffset) : "",
+    suffix: endCluster ? endCluster.segment.slice(endCluster.offset - endCluster.startOffset) : "",
+  };
+}
+
+/** Deleting or replacing a paragraph break leaves the merged paragraph with the style Google chooses, so the alignment the editor kept is sent again. */
+function mergedParagraphAlignmentRequests(stepDocument, nextDoc, from, to) {
+  const $from = stepDocument.resolve(from);
+  const $to = stepDocument.resolve(to);
+  const joinsParagraphs = $from.parent.type.name === "paragraph" && $to.parent.type.name === "paragraph" && $from.parent !== $to.parent;
+  if (!joinsParagraphs || (alignmentOf($from.parent) === "START" && alignmentOf($to.parent) === "START")) return [];
+  const $merged = nextDoc.resolve(from);
+  if ($merged.parent.type.name !== "paragraph") return [];
+  const positionMap = buildProseMirrorToGoogleDocsPositionMap(nextDoc);
+  return [{ updateParagraphStyle: {
+    range: { startIndex: positionMap.mapPosition($merged.before()), endIndex: positionMap.mapPosition($merged.after()) },
+    paragraphStyle: { alignment: alignmentOf($merged.parent) },
+    fields: "alignment",
+  } }];
 }
 
 function tableInfos(document) {
@@ -1182,7 +1417,27 @@ function containsGoogleDocsList(doc, from, to) {
   return found;
 }
 
-function layoutParagraphs(doc, from, to) {
+/**
+ * The content the layout fallback rebuilds: the document, or the table cell that holds the change. A change may
+ * reach past the cell only through the closing tokens of the cell, its row and its table (a pasted list does);
+ * a change that reaches into other content has no cell to rebuild and gives null.
+ */
+function layoutContentOf(doc, from, to) {
+  const $from = doc.resolve(from);
+  for (let depth = $from.depth; depth > 0; depth -= 1) {
+    if (!TABLE_CELL_TYPE_NAMES.has($from.node(depth).type.name)) continue;
+    const content = { depth, start: $from.start(depth), end: $from.end(depth) };
+    let reachesOtherContent = false;
+    doc.nodesBetween(content.end, Math.max(to, content.end), (node, position) => {
+      reachesOtherContent ||= position >= content.end;
+      return false;
+    });
+    return reachesOtherContent ? null : content;
+  }
+  return { depth: 0, start: 0, end: doc.content.size };
+}
+
+function layoutParagraphs(doc, from, to, contentStart = 0) {
   const paragraphs = [];
   let supported = true;
   let listIndex = -1;
@@ -1201,7 +1456,8 @@ function layoutParagraphs(doc, from, to) {
       supported = false;
     }
   };
-  doc.forEach((node, position) => {
+  doc.resolve(contentStart).parent.forEach((node, offset) => {
+    const position = contentStart + offset;
     if (position < from || position + node.nodeSize > to) return;
     if (isGoogleDocsListNode(node)) listIndex += 1;
     collect(node, position, 0, null);
@@ -1209,7 +1465,7 @@ function layoutParagraphs(doc, from, to) {
   return supported ? paragraphs : null;
 }
 
-function paragraphBulletRequests(doc, positionMap, from, to, paragraphs) {
+function paragraphBulletRequests(doc, positionMap, from, to, paragraphs, contentStart = 0) {
   const range = { startIndex: positionMap.mapPosition(from), endIndex: positionMap.mapPosition(to) };
   const requests = [
     { deleteParagraphBullets: { range } },
@@ -1220,7 +1476,8 @@ function paragraphBulletRequests(doc, positionMap, from, to, paragraphs) {
     } },
   ];
   const lists = [];
-  doc.forEach((node, position) => {
+  doc.resolve(contentStart).parent.forEach((node, offset) => {
+    const position = contentStart + offset;
     if (position >= from && position < to && isGoogleDocsListNode(node)) lists.push({ node, position });
   });
   for (const { node, position } of lists.reverse()) {
@@ -1252,13 +1509,20 @@ function blockLayoutFallbackRequests(step, stepDocument, nextDoc) {
   const stepMap = step.getMap();
   const changed = changedRanges(step);
   if (!changed.length) return null;
-  const $start = stepDocument.resolve(Math.min(...changed.map((range) => range.oldStart)));
-  const $end = stepDocument.resolve(Math.max(...changed.map((range) => range.oldEnd)));
-  let from = $start.depth ? $start.before(1) : $start.pos;
-  let to = $end.depth ? $end.after(1) : $end.pos;
+  const changeStart = Math.min(...changed.map((range) => range.oldStart));
+  const changeEnd = Math.max(...changed.map((range) => range.oldEnd));
+  const content = layoutContentOf(stepDocument, changeStart, changeEnd);
+  if (!content) return null;
+  const $start = stepDocument.resolve(changeStart);
+  const $end = stepDocument.resolve(Math.min(changeEnd, content.end));
+  let from = $start.depth > content.depth ? $start.before(content.depth + 1) : $start.pos;
+  let to = $end.depth > content.depth ? $end.after(content.depth + 1) : $end.pos;
+  const mapToNextDoc = (position) => (content.depth && position >= content.end
+    ? nextDoc.resolve(content.start).end()
+    : stepMap.map(position, 1));
   const layoutBetween = () => ({
-    before: layoutParagraphs(stepDocument, from, to),
-    after: layoutParagraphs(nextDoc, from, stepMap.map(to, 1)),
+    before: layoutParagraphs(stepDocument, from, to, content.start),
+    after: layoutParagraphs(nextDoc, from, mapToNextDoc(to), content.start),
   });
   let layout = layoutBetween();
   if (!layout.before || !layout.after) return null;
@@ -1267,7 +1531,7 @@ function blockLayoutFallbackRequests(step, stepDocument, nextDoc) {
     while (isGoogleDocsListNode(stepDocument.resolve(to).nodeAfter)) to += stepDocument.resolve(to).nodeAfter.nodeSize;
     layout = layoutBetween();
   }
-  const afterEnd = stepMap.map(to, 1);
+  const afterEnd = mapToNextDoc(to);
   const summarize = (paragraphs) => paragraphs.map(({ node, depth, listType, listIndex }) => ({
     text: googleDocsPlainText(node.content),
     depth,
@@ -1283,27 +1547,29 @@ function blockLayoutFallbackRequests(step, stepDocument, nextDoc) {
   const requests = [];
   const sameText = beforeSummary.length === afterSummary.length
     && beforeSummary.every((paragraph, index) => paragraph.text === afterSummary[index].text);
+  let inheritsAlignment = false;
   if (!sameText) {
     const stepPositionMap = buildProseMirrorToGoogleDocsPositionMap(stepDocument);
     const startIndex = stepPositionMap.mapPosition(from);
     const endIndex = stepPositionMap.mapPosition(to);
-    const replacesDocumentEnd = endIndex === stepPositionMap.mapPosition(stepDocument.content.size);
+    const replacesContentEnd = endIndex === stepPositionMap.mapPosition(content.end);
     const insertedText = insertedStepText(nextDoc, from, afterEnd);
-    const text = replacesDocumentEnd ? insertedText.replace(/\n$/, "") : insertedText;
-    const deleteEnd = replacesDocumentEnd ? endIndex - 1 : endIndex;
+    const text = replacesContentEnd ? insertedText.replace(/\n$/, "") : insertedText;
+    const deleteEnd = replacesContentEnd ? endIndex - 1 : endIndex;
+    inheritsAlignment = !replacesContentEnd && alignmentOf(stepDocument.resolve(to).nodeAfter) !== "START";
     if (startIndex < deleteEnd) requests.push({ deleteContentRange: { range: { startIndex, endIndex: deleteEnd } } });
     if (text) {
-      const appendsAfterFinalNewline = replacesDocumentEnd && startIndex === endIndex;
+      const appendsAfterFinalNewline = replacesContentEnd && startIndex === endIndex;
       requests.push({ insertText: appendsAfterFinalNewline
         ? { location: { index: startIndex - 1 }, text: `\n${text}` }
         : { location: { index: startIndex }, text } });
       requests.push(...documentTextStyleRequests(nextDoc, nextMap, from, afterEnd));
     }
   }
-  if (hasAlignedParagraph(stepDocument, from, to) || hasAlignedParagraph(nextDoc, from, afterEnd)) {
+  if (inheritsAlignment || hasAlignedParagraph(stepDocument, from, to) || hasAlignedParagraph(nextDoc, from, afterEnd)) {
     requests.push(...paragraphAlignmentStyleRequests(nextDoc, nextMap, from, afterEnd));
   }
-  requests.push(...paragraphBulletRequests(nextDoc, nextMap, from, afterEnd, layout.after));
+  requests.push(...paragraphBulletRequests(nextDoc, nextMap, from, afterEnd, layout.after, content.start));
   return { branch: sameText ? "block-layout-bullets" : "block-layout-replace", requests };
 }
 
@@ -1375,9 +1641,22 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       });
       return requests;
     };
+    const graphemeEditRequests = ({ from, to, prefix, suffix }, replacement) => {
+      const startIndex = stepPositionMap.mapPosition(from);
+      const rewrittenText = prefix + replacement + suffix;
+      return [
+        ...deleteContentRequests(startIndex, stepPositionMap.mapPosition(to)),
+        ...(rewrittenText ? [
+          { insertText: { location: { index: startIndex }, text: rewrittenText } },
+          ...insertedTextRangeStyleRequests(nextDoc, from, json.from + step.slice.size + suffix.length),
+        ] : []),
+      ];
+    };
     const finishWithBlockLayoutFallback = (unsupportedBranch) => {
       const fallback = blockLayoutFallbackRequests(step, stepDocument, nextDoc);
-      return fallback ? finish(fallback.branch, fallback.requests) : finish(unsupportedBranch, []);
+      if (fallback) return finish(fallback.branch, fallback.requests);
+      debugEvent("gdocsSync", "unsupported-block-layout", { branch: unsupportedBranch, stepType: json.stepType, from: json.from, to: json.to });
+      return finish(unsupportedBranch, []);
     };
     const insertedNode = json.slice?.content?.[0];
     const insertedContent = step.slice?.content;
@@ -1465,10 +1744,21 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       ));
     }
     if (textStyle) {
-      return finish("text-style", [{ updateTextStyle: {
-        range: { startIndex: mappedStart, endIndex: mappedEnd },
-        ...textStyle,
-      } }], { fields: textStyle.fields });
+      const isLinkStep = json.mark?.type === "link";
+      const addsLink = isLinkStep && json.stepType === "addMark";
+      const removesLink = isLinkStep && json.stepType === "removeMark";
+      const setsFamilyOverPartlyBold = json.stepType === "addMark" && json.mark.attrs?.fontFamily
+        && isPartlyBold(nextDoc, json.from, json.to);
+      return finish("text-style", [
+        ...(setsFamilyOverPartlyBold
+          ? perRunFontFamilyRequests(nextDoc, json, existingTextStyle)
+          : [{ updateTextStyle: {
+            range: { startIndex: mappedStart, endIndex: mappedEnd },
+            ...textStyle,
+          } }]),
+        ...(addsLink ? linkedTextColorRequests(nextDoc, json.from, json.to) : []),
+        ...(removesLink ? unlinkedTextStyleRequests(nextDoc, json.from, json.to) : []),
+      ], { fields: textStyle.fields });
     }
     const liftsNestedItems = json.stepType === "replaceAround" && containsGoogleDocsList(stepDocument, json.gapFrom, json.gapTo);
     if (
@@ -1477,7 +1767,9 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       json.slice?.content?.length === 2 &&
       json.slice.content.every((node) => ["bulletList", "orderedList"].includes(node.type))
     ) {
+      const liftedIntoParentList = listAncestorTypes(nextDoc, step.getMap().map(json.gapFrom + 1, 1)).length > 0;
       if (liftsNestedItems) return finishWithBlockLayoutFallback("exit-list-with-nested-items");
+      if (liftedIntoParentList) return finishWithBlockLayoutFallback("lift-item-into-parent-list");
       return finish("exit-list", [{ deleteParagraphBullets: {
         range: { startIndex: mappedStart, endIndex: mappedEnd },
       } }]);
@@ -1492,6 +1784,7 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
     }
     if (json.stepType === "replaceAround" && json.insert === 0 && json.gapFrom > json.from) {
       if (liftsNestedItems) return finishWithBlockLayoutFallback("remove-list-with-nested-items");
+      if (listAncestorTypes(nextDoc, json.from + 1).length) return finishWithBlockLayoutFallback("remove-list-into-list-item");
       return finish("remove-list", [{ deleteParagraphBullets: {
         range: { startIndex: mappedStart, endIndex: mappedEnd },
       } }]);
@@ -1582,6 +1875,7 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       if (json.insert === 1) {
         return finish("switch-list", googleDocsListRebuildRequests(nextDoc, json.from));
       }
+      if (step.slice.content.textBetween(0, step.slice.content.size)) return finishWithBlockLayoutFallback("create-list-with-pasted-text");
       const createdList = nextDoc.nodeAt(json.from);
       const absorbsFollowingItems = isGoogleDocsListNode(createdList)
         && json.from + createdList.nodeSize > step.getMap().map(json.to, 1);
@@ -1617,6 +1911,7 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       const $insertion = stepDocument.resolve(json.from);
       const inheritsListBullet = $insertion.depth === 0
         && isGoogleDocsListNode(appendsAfterFinalNewline ? $insertion.nodeBefore : $insertion.nodeAfter);
+      const insertsIntoListItem = $insertion.parent.type.name === "listItem";
       return finish("insert-paragraph", [
         { insertText: appendsAfterFinalNewline
           ? { location: { index: mappedStart - 1 }, text: `\n${paragraphText}` }
@@ -1624,7 +1919,15 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
         ...(inheritsListBullet ? [{ deleteParagraphBullets: {
           range: { startIndex: mappedStart, endIndex: mappedStart + paragraphText.length + 1 },
         } }] : []),
-      ], { appendsAfterFinalNewline, inheritsListBullet });
+        ...neighbourAwareTextStyleRequests(nextDoc, json.from, json.from + step.slice.size),
+        ...insertedParagraphAlignmentRequests(
+          nextDoc,
+          json.from,
+          json.from + step.slice.size,
+          alignmentOf(appendsAfterFinalNewline ? $insertion.nodeBefore : $insertion.nodeAfter),
+        ),
+        ...(insertsIntoListItem ? outermostListRebuildRequests(nextDoc, json.from) : []),
+      ], { appendsAfterFinalNewline, inheritsListBullet, insertsIntoListItem });
     }
     if (
       json.stepType === "replace" &&
@@ -1640,12 +1943,7 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
         replacementRequests.push({
           insertText: { location: { index: mappedStart }, text: replacementText },
         });
-        replacementRequests.push(...documentTextStyleRequests(
-          nextDoc,
-          resultingPositionMap,
-          json.from,
-          json.from + step.slice.size,
-        ));
+        replacementRequests.push(...insertedTextRangeStyleRequests(nextDoc, json.from, json.from + step.slice.size));
         if (hasAlignedParagraph(stepDocument, json.from, json.to) || hasAlignedParagraph(nextDoc, json.from, json.from + step.slice.size)) {
           replacementRequests.push(...paragraphAlignmentStyleRequests(
             nextDoc,
@@ -1667,11 +1965,15 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       json.slice.openEnd === 2 &&
       json.slice.content.every((node) => node.type === "listItem")
     ) {
-      const restoredText = insertedStepText(nextDoc, json.from, step.getMap().map(json.from, 1));
-      return finish(restoredText === "\n" ? "split-list-item" : "restore-list-items", [{ insertText: {
-        location: { index: mappedStart },
-        text: restoredText || "\n",
-      } }], { restoredText });
+      const insertedEnd = step.getMap().map(json.from, 1);
+      const restoredText = insertedStepText(nextDoc, json.from, insertedEnd);
+      return finish(restoredText === "\n" ? "split-list-item" : "restore-list-items", [
+        { insertText: {
+          location: { index: mappedStart },
+          text: restoredText || "\n",
+        } },
+        ...(restoredText && restoredText !== "\n" ? neighbourAwareTextStyleRequests(nextDoc, json.from, insertedEnd) : []),
+      ], { restoredText });
     }
     if (
       json.stepType === "replace" &&
@@ -1686,18 +1988,15 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
           text: restoredText || "\n",
         },
       }];
-      let hasFormattedText = false;
-      step.slice.content.descendants((node) => {
-        if (node.isText && node.marks.length) hasFormattedText = true;
-      });
-      if (hasFormattedText && restoredText && restoredText !== "\n") {
-        paragraphRequests.push(...documentTextStyleRequests(
-          nextDoc,
-          resultingPositionMap,
-          json.from,
-          step.getMap().map(json.from, 1),
-        ));
+      const insertedEnd = step.getMap().map(json.from, 1);
+      if (restoredText && restoredText !== "\n") {
+        paragraphRequests.push(...neighbourAwareTextStyleRequests(nextDoc, json.from, insertedEnd));
       }
+      const $insertion = stepDocument.resolve(json.from);
+      const inheritingParagraph = $insertion.parent.type.name === "paragraph"
+        ? $insertion.parent
+        : $insertion.nodeAfter ?? $insertion.nodeBefore;
+      paragraphRequests.push(...insertedParagraphAlignmentRequests(nextDoc, json.from, insertedEnd, alignmentOf(inheritingParagraph)));
       return finish(restoredText === "\n" ? "paragraph-break" : "insert-paragraphs", paragraphRequests, { restoredText });
     }
     if (json.stepType === "replace" && json.from === json.to && insertedNode?.type === "hardBreak") {
@@ -1829,19 +2128,22 @@ export function transactionToGoogleDocsBatchUpdateRequests(transaction, proseMir
       if (deletesBlocksBeforeTable) {
         return finish("delete-blocks-before-table", deleteContentRequests(mappedStart - 1, mappedEnd - 1));
       }
-      return finish("delete-content", deleteContentRequests(mappedStart, mappedEnd));
+      const clusterEdit = graphemeAlignedEdit(stepDocument, json.from, json.to);
+      if (clusterEdit) return finish("delete-inside-grapheme-cluster", graphemeEditRequests(clusterEdit, ""), { clusterPrefix: clusterEdit.prefix, clusterSuffix: clusterEdit.suffix });
+      return finish("delete-content", [
+        ...deleteContentRequests(mappedStart, mappedEnd),
+        ...mergedParagraphAlignmentRequests(stepDocument, nextDoc, json.from, json.to),
+      ]);
     }
     if (json.from !== json.to && text !== null) {
+      const clusterEdit = graphemeAlignedEdit(stepDocument, json.from, json.to);
+      if (clusterEdit) return finish("replace-inside-grapheme-cluster", graphemeEditRequests(clusterEdit, text), { clusterPrefix: clusterEdit.prefix, clusterSuffix: clusterEdit.suffix });
       const requests = deleteContentRequests(mappedStart, mappedEnd);
       if (text) {
         requests.push({ insertText: { location: { index: mappedStart }, text } });
-        requests.push(...documentTextStyleRequests(
-          nextDoc,
-          resultingPositionMap,
-          json.from,
-          json.from + step.slice.size,
-        ));
+        requests.push(...insertedTextRangeStyleRequests(nextDoc, json.from, json.from + step.slice.size));
       }
+      requests.push(...mergedParagraphAlignmentRequests(stepDocument, nextDoc, json.from, json.to));
       return finish("replace-plain-text", requests);
     }
     if (json.from !== json.to || !text) return finishWithBlockLayoutFallback("skipped-noop");
@@ -2154,12 +2456,20 @@ function joinedAdjacentListRequests(before, after) {
 
 /**
  * Rebuilds the Google bullets of one list, nested items included, as a single Google list so numbering
- * continues across nested items. Nested items of another list type are then rebuilt as their own runs.
+ * continues across nested items. Google gives nested items the glyph type of the outermost list.
  */
+function outermostListRebuildRequests(doc, position) {
+  const $position = doc.resolve(position);
+  for (let depth = 0; depth <= $position.depth; depth += 1) {
+    if (isGoogleDocsListNode($position.node(depth))) return googleDocsListRebuildRequests(doc, $position.before(depth));
+  }
+  return [];
+}
+
 function googleDocsListRebuildRequests(doc, listPosition, listEnd = listPosition + doc.nodeAt(listPosition).nodeSize) {
-  const list = doc.nodeAt(listPosition);
   const positionMap = buildProseMirrorToGoogleDocsPositionMap(doc);
   const paragraphs = [];
+  let outermostListPreset = null;
   doc.nodesBetween(listPosition, listEnd, (node, position) => {
     if (node.type.name !== "paragraph") return;
     const resolved = doc.resolve(position + 1);
@@ -2168,27 +2478,15 @@ function googleDocsListRebuildRequests(doc, listPosition, listEnd = listPosition
       if (isGoogleDocsListNode(resolved.node(depth))) listAncestors.push(resolved.node(depth));
     }
     if (!listAncestors.length) return;
+    outermostListPreset ??= GOOGLE_DOCS_LIST_PRESETS[nodeType(listAncestors[0])];
     paragraphs.push({
       startIndex: positionMap.mapPosition(position),
       endIndex: positionMap.mapPosition(position + node.nodeSize),
       textIndex: positionMap.mapPosition(position + 1),
       tabCount: listAncestors.length - 1,
-      bulletPreset: GOOGLE_DOCS_LIST_PRESETS[nodeType(listAncestors.at(-1))],
     });
   });
-  const listPreset = GOOGLE_DOCS_LIST_PRESETS[nodeType(list)];
-  const requests = googleDocsBulletRunRequests(paragraphs, listPreset);
-  let nestedRun = [];
-  const flushNestedRun = () => {
-    requests.push(...googleDocsBulletRunRequests(nestedRun, nestedRun[0]?.bulletPreset));
-    nestedRun = [];
-  };
-  paragraphs.forEach((paragraph) => {
-    if (paragraph.bulletPreset === listPreset) flushNestedRun();
-    else nestedRun.push(paragraph);
-  });
-  flushNestedRun();
-  return requests;
+  return googleDocsBulletRunRequests(paragraphs, outermostListPreset);
 }
 
 /**

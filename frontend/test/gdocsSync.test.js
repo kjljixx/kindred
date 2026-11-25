@@ -2551,7 +2551,7 @@ describe("list type and nesting fixes", () => {
     return { requests, html };
   }
 
-  it("keeps the nesting level when toggling the list type of a nested item", () => {
+  it("keeps the nesting level and the parent's list type when toggling the list type of a nested item", () => {
     const { requests } = listRequests(
       "<ol><li><p>apple</p><ol><li><p>banana</p></li></ol></li><li><p>cherry</p></li></ol>",
       (editor, textStart) => {
@@ -2565,7 +2565,7 @@ describe("list type and nesting fixes", () => {
       indentReset({ startIndex: 7, endIndex: 14 }),
       tab(7),
       anchor(7),
-      { createParagraphBullets: { range: { startIndex: 7, endIndex: 16 }, bulletPreset: BULLET } },
+      { createParagraphBullets: { range: { startIndex: 7, endIndex: 16 }, bulletPreset: ORDERED } },
       removeAnchor(7),
     ]);
   });
@@ -2618,13 +2618,6 @@ describe("list type and nesting fixes", () => {
       tab(14),
       tab(7),
       { createParagraphBullets: { range: { startIndex: 1, endIndex: 30 }, bulletPreset: ORDERED } },
-      { deleteParagraphBullets: { range: { startIndex: 7, endIndex: 21 } } },
-      indentReset({ startIndex: 7, endIndex: 21 }),
-      tab(14),
-      tab(7),
-      anchor(7),
-      { createParagraphBullets: { range: { startIndex: 7, endIndex: 24 }, bulletPreset: BULLET } },
-      removeAnchor(7),
     ]);
   });
 

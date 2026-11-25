@@ -23,6 +23,7 @@ export const CONFIG = {
       preserveInitialTableParagraph: true,
       pasteParagraphsAsListItems: true,
       splitMultiParagraphListItems: true,
+      matchNestedListTypeToParent: true,
       treatArialAsDefaultFont: true,
     },
   },
@@ -57,6 +58,7 @@ const REQUIRED_GOOGLE_DOCS_COMPATIBILITY_FEATURES = {
   preserveInitialTableParagraph: "preserve the initial paragraph before tables",
   pasteParagraphsAsListItems: "turn paragraphs pasted into a list item into list items",
   splitMultiParagraphListItems: "split list items that hold several paragraphs into one list item per paragraph",
+  matchNestedListTypeToParent: "give nested lists the list type of their parent list",
   treatArialAsDefaultFont: "treat Arial as the default font",
 };
 

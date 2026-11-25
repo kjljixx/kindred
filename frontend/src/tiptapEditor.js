@@ -52,6 +52,7 @@ function storedMarksMatchLocked(storedMarks, lockedMarksJson, schema) {
 const formatLockPluginKey = new PluginKey("formatLock");
 
 const GOOGLE_DOCS_PARAGRAPH_TYPES = new Set(["paragraph", "bulletList", "orderedList"]);
+const LIST_TYPE_NAMES = new Set(["bulletList", "orderedList"]);
 
 /** Google Docs keeps a paragraph (list items included) on both sides of every table. */
 function missingTableParagraphPositions(doc, { betweenTables, aroundTables }) {
@@ -93,6 +94,21 @@ function changedRangesInFinalDoc(transactions) {
   });
 }
 
+/** Google keeps the glyph type of the outermost list for every nested item, so lists nested in a list of another type are listed with the type they must take. */
+function nestedListTypeMismatches(doc) {
+  const mismatches = [];
+  const visit = (node, position, outerListType) => {
+    let listType = outerListType;
+    if (LIST_TYPE_NAMES.has(node.type.name)) {
+      if (outerListType && node.type !== outerListType) mismatches.push({ position, type: outerListType, attrs: node.attrs });
+      listType = outerListType ?? node.type;
+    }
+    node.forEach((child, offset) => visit(child, position + 1 + offset, listType));
+  };
+  doc.forEach((node, offset) => visit(node, offset, null));
+  return mismatches;
+}
+
 /** Split positions that give every paragraph of a list item with several paragraphs an item of its own; nested lists stay with the paragraph before them. */
 function multiParagraphListItemSplitPositions(doc, ranges) {
   const positions = [];
@@ -120,6 +136,7 @@ const GoogleDocsCompatibility = Extension.create({
   addOptions() {
     return {
       splitMultiParagraphListItems: () => false,
+      matchNestedListTypeToParent: () => false,
       mergeAdjacentLists: () => false,
       preserveInitialTableParagraph: () => false,
       requireTableSeparatorParagraphs: () => false,
@@ -146,6 +163,7 @@ const GoogleDocsCompatibility = Extension.create({
       this.options.requireParagraphsAroundTables?.() === true;
     const keepTablesOutOfLists = () => this.options.keepTablesOutOfLists?.() === true;
     const splitMultiParagraphListItems = () => this.options.splitMultiParagraphListItems?.() === true;
+    const matchNestedListTypeToParent = () => this.options.matchNestedListTypeToParent?.() === true;
     return [
       new Plugin({
         appendTransaction(transactions, _oldState, newState) {
@@ -157,6 +175,27 @@ const GoogleDocsCompatibility = Extension.create({
           for (const position of [...positions].reverse()) transaction.split(position);
           transaction.setMeta("skipGoogleDocsSync", "list-item-paragraph-split");
           debugEvent("editor", "list-item-paragraph-split", { splitCount: positions.length, positions });
+          return transaction;
+        },
+      }),
+      new Plugin({
+        appendTransaction(transactions, oldState, newState) {
+          if (!matchNestedListTypeToParent()) return null;
+          if (!transactions.some((transaction) => transaction.docChanged)) return null;
+          const mismatches = nestedListTypeMismatches(newState.doc);
+          if (!mismatches.length) return null;
+          const transaction = newState.tr;
+          for (const { position, type, attrs } of mismatches) transaction.setNodeMarkup(position, type, attrs);
+          transaction.setMeta("skipGoogleDocsSync", "nested-list-type-repair");
+          const restoresPreviousDocument = transaction.doc.eq(oldState.doc);
+          if (restoresPreviousDocument) {
+            for (const source of transactions) source.setMeta("skipGoogleDocsSync", "nested-list-type-repair");
+          }
+          debugEvent("editor", "nested-list-type-repair", {
+            repairedLists: mismatches.length,
+            positions: mismatches.map(({ position }) => position),
+            restoresPreviousDocument,
+          });
           return transaction;
         },
       }),
@@ -3801,6 +3840,8 @@ export function createKindredEditor({
       GoogleDocsCompatibility.configure({
         splitMultiParagraphListItems:
           googleDocsCompatibility.splitMultiParagraphListItems ?? (() => false),
+        matchNestedListTypeToParent:
+          googleDocsCompatibility.matchNestedListTypeToParent ?? (() => false),
         mergeAdjacentLists: googleDocsCompatibility.mergeAdjacentLists ?? (() => false),
         preserveInitialTableParagraph:
           googleDocsCompatibility.preserveInitialTableParagraph ?? (() => false),

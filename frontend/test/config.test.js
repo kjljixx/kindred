@@ -13,6 +13,7 @@ const enabledConfig = {
       preserveInitialTableParagraph: true,
       pasteParagraphsAsListItems: true,
       splitMultiParagraphListItems: true,
+      matchNestedListTypeToParent: true,
       treatArialAsDefaultFont: true,
     },
   },
@@ -42,6 +43,7 @@ describe("Google Docs compatibility config", () => {
       + "disable automatic trailing paragraphs, preserve the initial paragraph before tables, "
       + "turn paragraphs pasted into a list item into list items, "
       + "split list items that hold several paragraphs into one list item per paragraph, "
+      + "give nested lists the list type of their parent list, "
       + "treat Arial as the default font.",
     );
   });

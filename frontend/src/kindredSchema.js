@@ -844,7 +844,7 @@ export function normalizeDoc(doc) {
 }
 
 export function htmlToDoc(html) {
-  const raw = String(html || "").trim() || "<p></p>";
+  const raw = String(html || "").replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, "") || "<p></p>";
   try {
     const json = generateJSON(raw, kindredContentExtensions());
     return normalizeDoc(json);
