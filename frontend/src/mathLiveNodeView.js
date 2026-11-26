@@ -158,6 +158,15 @@ export function createMathLiveNodeView({ node, view, getPos }) {
     exitToDocument("forward");
   };
 
+  const exitOnSpaceAtEnd = (event) => {
+    if (event.key !== " " || event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!field.selectionIsCollapsed || field.position !== field.lastOffset) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    exitToDocument("forward");
+    view.dispatch(view.state.tr.insertText(" "));
+  };
+
   const clearDocumentSelection = () => {
     const pos = getPos();
     if (typeof pos !== "number") return;
@@ -200,6 +209,7 @@ export function createMathLiveNodeView({ node, view, getPos }) {
   field.addEventListener("selection-change", clearAutocalcSelectionState);
   field.addEventListener("keydown", exitAfterSelectedAutocalcResult, true);
   field.addEventListener("keydown", exitOnEnter, true);
+  field.addEventListener("keydown", exitOnSpaceAtEnd, true);
 
   const stopEvent = (event) => {
     if (!event.target.closest?.(".kindred-math-node")) return false;
@@ -250,6 +260,7 @@ export function createMathLiveNodeView({ node, view, getPos }) {
       field.removeEventListener("selection-change", clearAutocalcSelectionState);
       field.removeEventListener("keydown", exitAfterSelectedAutocalcResult, true);
       field.removeEventListener("keydown", exitOnEnter, true);
+      field.removeEventListener("keydown", exitOnSpaceAtEnd, true);
       if (getActiveMathField() === field) setActiveMathField(null);
     },
   };

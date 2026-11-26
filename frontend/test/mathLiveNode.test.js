@@ -322,6 +322,69 @@ describe("mathLive node editing", () => {
     nodeView.destroy();
   });
 
+  describe("Space at the visual end of the formula", () => {
+    const spaceTestView = () => {
+      const schema = new Schema({
+        nodes: {
+          doc: { content: "paragraph+" },
+          paragraph: { content: "inline*", group: "block" },
+          text: { group: "inline" },
+          mathLive: { group: "inline", inline: true, atom: true, attrs: { asciiMath: { default: "" } } },
+        },
+      });
+      let state = EditorState.create({
+        doc: schema.node("doc", null, [
+          schema.node("paragraph", null, [schema.node("mathLive", { asciiMath: "x^2" }), schema.text("after")]),
+        ]),
+      });
+      const nodeView = createMathLiveNodeView({
+        node: { attrs: { asciiMath: "x^2" }, nodeSize: 1 },
+        view: {
+          get state() {
+            return state;
+          },
+          dispatch: (transaction) => {
+            state = state.apply(transaction);
+          },
+          focus: () => {},
+        },
+        getPos: () => 1,
+      });
+      const field = nodeView.dom.querySelector("math-field");
+      field.selectionIsCollapsed = true;
+      field.lastOffset = 3;
+      return { nodeView, field, getState: () => state };
+    };
+    const pressSpace = (field) => {
+      const event = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+      field.dispatchEvent(event);
+      return event;
+    };
+
+    it("leaves the node and inserts a space after it", () => {
+      const { nodeView, field, getState } = spaceTestView();
+      field.position = 3;
+
+      const event = pressSpace(field);
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(getState().doc.textContent).toBe(" after");
+      expect(getState().selection.from).toBe(3);
+      nodeView.destroy();
+    });
+
+    it("leaves Space to MathLive when the caret is not at the end", () => {
+      const { nodeView, field, getState } = spaceTestView();
+      field.position = 1;
+
+      const event = pressSpace(field);
+
+      expect(event.defaultPrevented).toBe(false);
+      expect(getState().doc.textContent).toBe("after");
+      nodeView.destroy();
+    });
+  });
+
   it.each(["ArrowLeft", "ArrowRight"])("leaves Shift+%s selection to MathLive", (key) => {
     const nodeView = createMathLiveNodeView({
       node: {
