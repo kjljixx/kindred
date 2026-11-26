@@ -38,6 +38,7 @@ import { createMathLiveNodeView, MathLiveNavigation, getActiveMathField, subscri
 import { overlayKey } from "./editorKeys.js";
 import { loadColoris } from "./optionalAssets.js";
 import { escapeHtml } from "./htmlEscape.js";
+import { wordDiffParts } from "./wordDiff.js";
 
 const keptSelectionKey = new PluginKey("keptSelection");
 
@@ -2448,41 +2449,6 @@ function listItemsWithPositions(list, listPos) {
   return items;
 }
 
-function listWordDiffParts(oldText, newText) {
-  const tokenize = (value) => String(value || "").match(/\s+|[A-Za-z0-9_]+|[^\w\s]/gu) || [];
-  const oldTokens = tokenize(oldText);
-  const newTokens = tokenize(newText);
-  const dp = Array.from({ length: oldTokens.length + 1 }, () =>
-    new Array(newTokens.length + 1).fill(0)
-  );
-  for (let i = 1; i <= oldTokens.length; i++) {
-    for (let j = 1; j <= newTokens.length; j++) {
-      dp[i][j] = oldTokens[i - 1] === newTokens[j - 1]
-        ? dp[i - 1][j - 1] + 1
-        : Math.max(dp[i - 1][j], dp[i][j - 1]);
-    }
-  }
-  const reversed = [];
-  let i = oldTokens.length;
-  let j = newTokens.length;
-  while (i || j) {
-    if (i && j && oldTokens[i - 1] === newTokens[j - 1]) {
-      reversed.push([DIFF_EQUAL, oldTokens[i - 1]]); i--; j--;
-    } else if (j && (!i || dp[i][j - 1] >= dp[i - 1][j])) {
-      reversed.push([DIFF_INSERT, newTokens[j - 1]]); j--;
-    } else {
-      reversed.push([DIFF_DELETE, oldTokens[i - 1]]); i--;
-    }
-  }
-  reversed.reverse();
-  return reversed.reduce((parts, [kind, text]) => {
-    const last = parts[parts.length - 1];
-    if (last && last[0] === kind) last[1] += text;
-    else parts.push([kind, text]);
-    return parts;
-  }, []);
-}
-
 /** Where each own paragraph of a list item starts in the item's own text (nested lists excluded). */
 function ownTextSegments(item) {
   const segments = [];
@@ -2535,7 +2501,7 @@ function appendListItemTextDiff(item, oldText, newText, decorations, key) {
   if (!item || oldText === newText) return;
   const segments = ownTextSegments(item);
   let currentOffset = 0;
-  for (const [op, text] of listWordDiffParts(oldText, newText)) {
+  for (const [op, text] of wordDiffParts(oldText, newText)) {
     if (!text) continue;
     if (op === DIFF_INSERT) {
       for (const range of ownTextPmRanges(segments, currentOffset, currentOffset + text.length)) {

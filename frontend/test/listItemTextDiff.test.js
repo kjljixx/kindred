@@ -53,6 +53,12 @@ describe("Diff of an edited list item", () => {
     expect(insertedText(texts)).toBe("onetwo");
   });
 
+  it("shows a rewritten item as one phrase instead of word-by-word swaps", () => {
+    const { texts } = render(list(item("alpha beta gamma delta")), list(item("one two three four")));
+    expect(texts(".diff-del")).toEqual(["alpha beta gamma delta"]);
+    expect(texts(".diff-ins")).toEqual(["one two three four"]);
+  });
+
   it("replaces a changed emoji as a whole character", () => {
     const { texts, html } = render(list(item("a \u{1F600} b")), list(item("a \u{1F601} b")));
     expect(insertedText(texts)).toBe("\u{1F601}");
