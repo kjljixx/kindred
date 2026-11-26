@@ -2010,14 +2010,14 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   }
 
   function renderFolderMenu() {
-    const item = (value, label) =>
-      `<button type="button" role="menuitemradio" aria-checked="${value === draftFolderFilter}" data-filter="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
+    const item = (value, label, className = "") =>
+      `<button type="button" role="menuitemradio" class="${className}" aria-checked="${value === draftFolderFilter}" data-filter="${escapeHtml(value)}">${escapeHtml(label)}</button>`;
     const folderItems = folderState.folders.map((f) => item(f.id, f.name)).join("");
     draftFolderMenu.innerHTML =
-      item("", "All drafts") +
-      (folderItems ? `<hr>${folderItems}` : "") +
-      `<hr>${item(UNFILED_FILTER, "Unfiled")}` +
-      `<hr><button type="button" role="menuitem" class="folder-edit-btn" data-action="edit-folders">Edit folders</button>`;
+      item("", "All drafts", "folder-special") +
+      folderItems +
+      item(UNFILED_FILTER, "Unfiled", "folder-special") +
+      `<button type="button" role="menuitem" class="folder-edit-btn" data-action="edit-folders">Edit folders</button>`;
   }
 
   function renderDraftRows() {
@@ -2282,8 +2282,8 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   function openMoveMenu({ id, anchor }) {
     closeMoveMenu();
     const currentFolderId = folderState.assignments[id] || "";
-    const radio = (label, target) =>
-      `<button type="button" role="menuitemradio" class="move-menu-item" aria-checked="${target === currentFolderId}" data-target="${escapeHtml(target)}">${escapeHtml(label)}</button>`;
+    const radio = (label, target, extraClass = "") =>
+      `<button type="button" role="menuitemradio" class="move-menu-item ${extraClass}" aria-checked="${target === currentFolderId}" data-target="${escapeHtml(target)}">${escapeHtml(label)}</button>`;
     const el = document.createElement("div");
     el.className = "export-menu move-menu";
     el.setAttribute("role", "menu");
@@ -2292,8 +2292,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       (folderState.folders.length
         ? folderState.folders.map((folder) => radio(folder.name, folder.id)).join("")
         : `<button type="button" role="menuitem" class="move-menu-item" disabled>No folders yet</button>`) +
-      "<hr>" +
-      radio("Unfiled", "");
+      radio("Unfiled", "", "folder-special");
     document.body.append(el);
 
     const margin = 8;
