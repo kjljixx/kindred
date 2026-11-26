@@ -1,5 +1,5 @@
 import { Schema } from "@tiptap/pm/model";
-import { EditorState, Plugin } from "@tiptap/pm/state";
+import { EditorState, Plugin, TextSelection } from "@tiptap/pm/state";
 import { describe, expect, it } from "vitest";
 import { convertAsciiMathToLatex, convertLatexToAsciiMath } from "mathlive";
 import AsciiMathParser from "asciimath2tex";
@@ -10,6 +10,7 @@ import {
 } from "../src/mathCompute.js";
 import { overlayKey } from "../src/editorKeys.js";
 import {
+  isUnfinishedMath,
   mathNodeTransaction,
   userInsertedEquals,
   userInsertedMathDelimiter,
@@ -166,6 +167,24 @@ describe("MathLive abs-value latex roundtrip", () => {
   });
 });
 
+describe("isUnfinishedMath", () => {
+  it.each([
+    "x +", "a =", "a <=", "2 *", "x -", "x^", "E_", "x ->", "p =>", "a <=>",
+    "f(", "f(x, ", "(a + b", "sum_(n=1", "sin", "x sqrt", "int_0^1", "sum_(n=1)^oo",
+    "lim_(x->0)", "int", "int_(-(pi)/(2))^((pi)/(2))", "prod_(i=1)^n",
+  ])("treats %s as unfinished", (source) => {
+    expect(isUnfinishedMath(source)).toBe(true);
+  });
+
+  it.each([
+    "x", "pi", "lambda", "42", "E_x", "sin(x)", "f(x) = (a+b)", "|x|", "x^2", "E = mc^2",
+    "a/b", "5!", "x'", "dx", "int_0^1 x dx", "sum_(n=1)^3 n", "a, b", "int_0^1 x",
+    "E = lambda/(2 pi epsilon_0 r)", "",
+  ])("treats %s as finished", (source) => {
+    expect(isUnfinishedMath(source)).toBe(false);
+  });
+});
+
 describe("mathNodeTransaction", () => {
   const mathSchema = new Schema({
     nodes: {
@@ -291,6 +310,43 @@ describe("mathNodeTransaction", () => {
       pos: 1,
       expression: "2+2=",
       calculation: "4",
+    });
+  });
+
+  describe("caret focus for unfinished formulas", () => {
+    function typedState(text, caretOffset = text.length) {
+      const state = stateOf(paragraphOf(mathSchema.text(text)));
+      return state.apply(state.tr.setSelection(TextSelection.create(state.doc, 1 + caretOffset)));
+    }
+
+    function focusMeta(state, focusWhenUnfinished = true) {
+      return mathNodeTransaction(state, null, false, null, null, focusWhenUnfinished)
+        ?.getMeta("focusMathNodeEnd");
+    }
+
+    it("focuses the node when the caret follows an unfinished formula", () => {
+      expect(focusMeta(typedState("f(x, "))).toEqual({ pos: 1 });
+      expect(focusMeta(typedState("Let int_0^1 "))).toEqual({ pos: 5 });
+      expect(focusMeta(typedState("y = x^2+ "))).toBeDefined();
+    });
+
+    it("leaves complete formulas alone", () => {
+      expect(focusMeta(typedState("x^2 "))).toBeUndefined();
+    });
+
+    it("needs the flag and a caret at the end of the converted range", () => {
+      expect(focusMeta(typedState("f(x, "), false)).toBeUndefined();
+      expect(focusMeta(typedState("f(x, hello", 0))).toBeUndefined();
+    });
+
+    it("keeps calculator behavior when a result was appended", () => {
+      const transaction = mathNodeTransaction(typedState("2+2="), null, true, null, null, true);
+      expect(transaction.getMeta("focusMathNodeEnd")).toBeUndefined();
+      expect(transaction.getMeta("selectCalculatedSuffix")).toBeDefined();
+    });
+
+    it("maps the position when an earlier formula is also converted", () => {
+      expect(focusMeta(typedState("x^2 and f(x, "))).toEqual({ pos: 7 });
     });
   });
 

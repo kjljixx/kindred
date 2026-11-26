@@ -5,7 +5,7 @@ import { overlayKey } from "./editorKeys.js";
 import { calculateTrailingEquals } from "./mathCompute.js";
 import { classifyMathWithJev } from "./jevMathDetector.js";
 import { selectCalculatedSuffix } from "./mathLiveNodeView.js";
-import { classifyMath } from "./mathTextDetector.js";
+import { classifyMath, mathFunctions } from "./mathTextDetector.js";
 
 const mathTextKey = new PluginKey("kindredMathText");
 const MATH_BLOCK_TYPES = new Set(["paragraph"]);
@@ -120,12 +120,57 @@ function blockTouchesRanges(pos, node, ranges) {
   return ranges.some((range) => pos <= range.to && end >= range.from);
 }
 
+const TRAILING_OPERATOR = /[=+\-*\/^_<>]\s*$/u;
+const BRACKET_DEPTH_DELTA = { "(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1 };
+const BIG_OPERATOR = /(?:^|[^\p{L}])(?:int|sum|prod|lim)(?![\p{L}])/gu;
+const DANGLING_FUNCTIONS = new Set([...mathFunctions, "prod"]);
+
+function skipLimitAtom(source, index) {
+  if (!"([{".includes(source[index])) return index + (source.slice(index).match(/^[^\s^_]+/u)?.[0].length ?? 0);
+  let depth = 0;
+  for (let i = index; i < source.length; i += 1) {
+    depth += BRACKET_DEPTH_DELTA[source[i]] ?? 0;
+    if (depth === 0) return i + 1;
+  }
+  return source.length;
+}
+
+function endsWithBodylessBigOperator(source) {
+  const lastMatch = [...source.matchAll(BIG_OPERATOR)].at(-1);
+  if (!lastMatch) return false;
+  let index = lastMatch.index + lastMatch[0].length;
+  for (const marker of ["_", "^"]) {
+    while (/\s/u.test(source[index] ?? "")) index += 1;
+    if (source[index] === marker) index = skipLimitAtom(source, index + 1);
+  }
+  return source.slice(index).trim() === "";
+}
+
+/** True when the formula cannot be finished as written: the user is mid-expression. */
+export function isUnfinishedMath(asciiMath) {
+  const source = String(asciiMath || "").trim();
+  if (!source) return false;
+  if (TRAILING_OPERATOR.test(source)) return true;
+  let depth = 0;
+  for (const character of source) depth += BRACKET_DEPTH_DELTA[character] ?? 0;
+  if (depth > 0) return true;
+  if (DANGLING_FUNCTIONS.has(source.match(/(?:^|[^\p{L}])(\p{L}+)$/u)?.[1])) return true;
+  return endsWithBodylessBigOperator(source);
+}
+
+function caretFollowsRange(state, range) {
+  const { selection } = state;
+  if (!selection.empty || !selection.$head.sameParent(state.doc.resolve(range.to))) return false;
+  return selection.head >= range.to && state.doc.textBetween(range.to, selection.head).trim() === "";
+}
+
 export function mathNodeTransaction(
   state,
   editingMathNodePos = null,
   calculateAfterEquals = false,
   changedRanges = null,
   acceptRange = null,
+  focusWhenUnfinished = false,
 ) {
   if (isDiffOverlayActive(state)) return null;
   const replacements = [];
@@ -151,6 +196,7 @@ export function mathNodeTransaction(
 
   if (!replacements.length) return null;
   let tr = state.tr;
+  let focusTarget = null;
   for (const replacement of replacements.reverse()) {
     const marks = tr.doc.resolve(replacement.from).marks();
     const calculatedResult = calculateAfterEquals
@@ -168,7 +214,22 @@ export function mathNodeTransaction(
       null,
       marks,
     );
+    const stepsBefore = tr.steps.length;
     tr = tr.replaceWith(replacement.from, replacement.to, mathNode);
+    if (
+      focusWhenUnfinished
+      && calculatedResult == null
+      && caretFollowsRange(state, replacement)
+      && isUnfinishedMath(replacement.asciiMath)
+    ) {
+      console.info(`Math caret moved into unfinished formula "${replacement.asciiMath.slice(-40)}"`);
+      focusTarget = { stepsBefore, from: replacement.from };
+    }
+  }
+  if (focusTarget) {
+    tr.setMeta("focusMathNodeEnd", {
+      pos: tr.mapping.slice(focusTarget.stepsBefore).map(focusTarget.from, -1),
+    });
   }
   tr.setMeta("mathNodeConversion", true);
   return tr;
@@ -299,7 +360,7 @@ export const MathText = Extension.create({
       key: mathTextKey,
       state: {
         init: () => null,
-        apply: (tr) => tr.getMeta("selectCalculatedSuffix") || null,
+        apply: (tr) => tr.getMeta("selectCalculatedSuffix") || tr.getMeta("focusMathNodeEnd") || null,
       },
       view() {
         return {
@@ -311,6 +372,10 @@ export const MathText = Extension.create({
               const field = nodeDom?.querySelector?.("math-field");
               if (!field) return;
               field.focus();
+              if (pendingSelection.calculation == null) {
+                field.position = -1;
+                return;
+              }
               selectCalculatedSuffix(
                 field,
                 pendingSelection.expression,
@@ -360,6 +425,10 @@ export const MathText = Extension.create({
 
         const version = ++requestVersion;
         const calculateAfterEquals = userInsertedEquals(transactions);
+        const typedByUser = !transactions.some((tr) => (
+          tr.getMeta("uiEvent") || tr.getMeta("paste") || tr.getMeta("history$")
+          || tr.getMeta("skipGoogleDocsSync")
+        ));
         const immediateConversion = definiteRangeKeys.size
           ? mathNodeTransaction(
             newState,
@@ -369,6 +438,7 @@ export const MathText = Extension.create({
             (text, range) => (
               definiteRangeKeys.has(`${text}:${range.start}:${range.end}`)
             ),
+            typedByUser,
           )
           : null;
         if (!candidates.length) return immediateConversion;
