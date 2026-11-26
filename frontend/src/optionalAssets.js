@@ -58,8 +58,8 @@ export function loadColoris() {
         swatches: [
           "#e4e4e7",
           "#ff9687",
-          "#e9cd64",
-          "#87e29e",
+          "#e9cd65",
+          "#87e29d",
           "#98e0ff",
           "#e1aaff"
         ],
