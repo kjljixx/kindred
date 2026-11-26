@@ -11,7 +11,10 @@ const mathPunctuation = new Set([
 const apostrophes = new Set(["'", "’"]);
 
 export const mathWords = new Set([
-  "pi", "sigma", "theta", "alpha", "beta", "gamma", "delta", "phi", "lambda", "oo" //oo = infinity
+  "pi", "sigma", "theta", "alpha", "beta", "gamma", "delta", "phi", "lambda",
+  "epsilon", "varepsilon", "zeta", "vartheta", "kappa", "mu", "nu", "xi", "rho", "tau",
+  "upsilon", "varphi", "chi", "psi", "omega",
+  "oo" //oo = infinity
 ]);
 
 const differentialVariables = new Set([

@@ -6,6 +6,7 @@ import AsciiMathParser from "asciimath2tex";
 import {
   calculateTrailingEquals,
   isMathLiveEqualsInput,
+  splitTopLevelRelations,
 } from "../src/mathCompute.js";
 import { overlayKey } from "../src/editorKeys.js";
 import {
@@ -103,6 +104,47 @@ describe("calculateTrailingEquals", () => {
   it("leaves symbolic expressions and equations alone", () => {
     expect(calculateTrailingEquals("x+x=")).toBeNull();
     expect(calculateTrailingEquals("x^2=4=")).toBeNull();
+  });
+});
+
+describe("calculateTrailingEquals with chained relations", () => {
+  it.each([
+    ["a = 2+3 =", "5"],
+    ["F = k q/r^2 = 9*2*3/4 =", "13.5"],
+    ["a <= 3+4 =", "7"],
+    ["a >= 3+4 =", "7"],
+    ["a != 3+4 =", "7"],
+    ["a := 2+3 =", "5"],
+    ["a -= 2+3 =", "5"],
+    ["a ~= 2+3 =", "5"],
+    ["sum_(n=1)^3 n =", "6"],
+  ])("evaluates the last segment of %s", (source, expected) => {
+    expect(calculateTrailingEquals(source)).toBe(expected);
+  });
+
+  it("does not split inside arrows or evaluate across them", () => {
+    expect(calculateTrailingEquals("x=2 => 3+4 =")).toBeNull();
+    expect(calculateTrailingEquals("p <=> 3+4 =")).toBeNull();
+  });
+
+  it("skips free variables and repeated values", () => {
+    expect(calculateTrailingEquals("F = k q/r^2 =")).toBeNull();
+    expect(calculateTrailingEquals("x^2 = 4 =")).toBeNull();
+    expect(calculateTrailingEquals("a = 2+3 = x+1 =")).toBeNull();
+  });
+
+  it("does not leak values between calls", () => {
+    calculateTrailingEquals("a = 2+3 =");
+    expect(calculateTrailingEquals("a+1=")).toBeNull();
+  });
+});
+
+describe("splitTopLevelRelations", () => {
+  it("splits on relations and keeps arrows and bracketed relations whole", () => {
+    expect(splitTopLevelRelations("a=b<=c")).toEqual(["a", "b", "c"]);
+    expect(splitTopLevelRelations("x=2 => y")).toEqual(["x", "2 => y"]);
+    expect(splitTopLevelRelations("sum_(n=1)^3 n")).toEqual(["sum_(n=1)^3 n"]);
+    expect(splitTopLevelRelations("p <=> q")).toEqual(["p <=> q"]);
   });
 });
 
@@ -352,5 +394,11 @@ describe("plainOffsetsToPmRange", () => {
     const range = plainOffsetsToPmRange(doc, start, start + "acted".length);
 
     expect(doc.textBetween(range.from, range.to)).toBe("acted");
+  });
+});
+
+describe("calculateTrailingEquals bound variables", () => {
+  it("evaluates limits whose variable is bound", () => {
+    expect(calculateTrailingEquals("lim_(x->0) sin(x)/x =")).toBe("1");
   });
 });

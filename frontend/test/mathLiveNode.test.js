@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { Schema } from "@tiptap/pm/model";
+import { Editor, getTextBetween, getTextSerializersFromSchema } from "@tiptap/core";
+import Document from "@tiptap/extension-document";
+import Paragraph from "@tiptap/extension-paragraph";
+import Text from "@tiptap/extension-text";
+import { MathLiveNode } from "../src/kindredSchema.js";
 import { EditorState } from "@tiptap/pm/state";
 import { blockToHtml, htmlToDoc, htmlToPlainText } from "../src/kindredSchema.js";
 import { createMathLiveNodeView } from "../src/mathLiveNodeView.js";
@@ -21,6 +26,22 @@ describe("mathLive node storage", () => {
     if (document.compatMode === "CSS1Compat") {
       expect(exported).toContain('class="katex"');
     }
+  });
+});
+
+describe("mathLive clipboard text", () => {
+  it("copies formulas as ASCIIMath in text/plain", () => {
+    const editor = new Editor({
+      extensions: [Document, Paragraph, Text, MathLiveNode],
+      content: '<p>Let <span data-kindred-math="E = 5">E = 5</span> now</p>',
+    });
+    const { doc } = editor.state;
+    const text = getTextBetween(doc, { from: 0, to: doc.content.size }, {
+      textSerializers: getTextSerializersFromSchema(editor.schema),
+    });
+    editor.destroy();
+
+    expect(text).toBe("Let E = 5 now");
   });
 });
 

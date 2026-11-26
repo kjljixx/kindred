@@ -10,6 +10,24 @@ describe("classifyMath", () => {
     expect(runText).toContain("x^");
   });
 
+  it("keeps Greek-word formulas in one range", () => {
+    const text = "Then E = lambda/(2 pi epsilon_0 r) holds.";
+    const [range] = classifyMath(text).ranges;
+    expect(text.slice(range.start, range.end)).toBe("E = lambda/(2 pi epsilon_0 r)");
+  });
+
+  it.each([
+    "epsilon", "varepsilon", "zeta", "vartheta", "kappa", "mu", "nu", "xi", "rho", "tau",
+    "upsilon", "varphi", "chi", "psi", "omega", "Xi", "Psi", "Omega",
+  ])("detects %s as a math word", (word) => {
+    const { ranges } = classifyMath(`so ${word} here`);
+    expect(ranges).toHaveLength(1);
+  });
+
+  it.each(["eta", "iota", "omicron", "hbar", "infty"])("leaves %s as prose", (word) => {
+    expect(classifyMath(`so ${word} here`).ranges).toHaveLength(0);
+  });
+
   it("does not treat lone numbers as math runs", () => {
     const result = classifyMath("I have 3 apples.");
     expect(result.runs).toHaveLength(0);

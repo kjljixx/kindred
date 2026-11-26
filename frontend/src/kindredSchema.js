@@ -168,6 +168,9 @@ export const MathLiveNode = TiptapNode.create({
   renderHTML({ HTMLAttributes }) {
     return ["span", { class: "render-latex", ...HTMLAttributes }, HTMLAttributes["data-kindred-math"]];
   },
+  renderText({ node }) {
+    return node.attrs.asciiMath;
+  },
   addNodeView() {
     return this.options.createNodeView || undefined;
   },
