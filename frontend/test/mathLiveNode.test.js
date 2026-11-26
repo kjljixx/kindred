@@ -81,6 +81,7 @@ describe("mathLive node editing", () => {
       getPos: () => 1,
     });
     const field = nodeView.dom.querySelector("math-field");
+    field.value = "";
     field.getValue = () => "";
     field.blur = () => events.push("field blur");
 
@@ -106,7 +107,41 @@ describe("mathLive node editing", () => {
       view: {},
       getPos: () => 1,
     });
-    expect(nodeView.dom.querySelector("math-field").value).toBe(expected);
+    expect(nodeView.dom.querySelector("math-field").value.replace(/\s+/gu, "")).toBe(expected);
+    nodeView.destroy();
+  });
+
+  it.each([
+    ["1/s^2", "\\frac{1}{s^{2}}"],
+    ["x/s^2", "\\frac{x}{s^{2}}"],
+    ["int_0^oo dz/(z^2+s^2)", "\\infty"],
+    ["hat(r)", "\\hat{r}"],
+    ["|x|", "\\left|x\\right|"],
+  ])("loads %s through asciimath2tex", (asciiMath, expected) => {
+    const nodeView = createMathLiveNodeView({
+      node: { attrs: { asciiMath }, nodeSize: 1 },
+      view: {},
+      getPos: () => 1,
+    });
+    const value = nodeView.dom.querySelector("math-field").value.replace(/\s+/gu, "");
+    expect(value).toContain(expected);
+    expect(value).not.toContain("lvert");
+    nodeView.destroy();
+  });
+
+  it("keeps the stored source when the field has content with no ASCIIMath form", () => {
+    const events = [];
+    const nodeView = createMathLiveNodeView({
+      node: { attrs: { asciiMath: "x" }, nodeSize: 1 },
+      view: { dispatch: () => events.push("dispatch"), focus: () => events.push("focus") },
+      getPos: () => 1,
+    });
+    const field = nodeView.dom.querySelector("math-field");
+    field.getValue = () => "";
+
+    field.dispatchEvent(new InputEvent("input", { inputType: "insertText", data: "x", bubbles: true }));
+
+    expect(events).toEqual([]);
     nodeView.destroy();
   });
 
@@ -179,7 +214,7 @@ describe("mathLive node editing", () => {
       ranges: [[4, 5]],
       direction: "forward",
     });
-    expect(field.value).toContain(`=${result}`);
+    expect(field.value.replace(/\s+/gu, "")).toContain(`=${result}`);
     expect(transactions).toHaveLength(1);
     nodeView.destroy();
   });

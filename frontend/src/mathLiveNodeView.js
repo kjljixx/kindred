@@ -1,51 +1,29 @@
 import "mathlive";
-import { convertAsciiMathToLatex } from "mathlive";
 import { Extension } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
 import { TextSelection } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
-import { parenthesizeFractionNumerators } from "./asciiMathFractions.js";
 import { calculateTrailingEquals, isMathLiveEqualsInput } from "./mathCompute.js";
+import { asciiMathToLatex } from "./mathRender.js";
 
-function parenthesizedLatex(source, start) {
-  if (!source.startsWith("\\left(", start)) return null;
-  let depth = 1;
-  const bodyStart = start + "\\left(".length;
-  for (let i = bodyStart; i < source.length;) {
-    if (source.startsWith("\\left(", i)) {
-      depth += 1;
-      i += "\\left(".length;
-    } else if (source.startsWith("\\right)", i)) {
-      depth -= 1;
-      if (!depth) return { body: source.slice(bodyStart, i), end: i + "\\right)".length };
-      i += "\\right)".length;
-    } else {
-      i += 1;
-    }
-  }
-  return null;
-}
-
-function restoreIndexedRoots(source) {
-  let result = "";
-  let cursor = 0;
-  const root = /\broot(?=\\left\()/g;
-  for (let match = root.exec(source); match; match = root.exec(source)) {
-    const index = parenthesizedLatex(source, root.lastIndex);
-    const radicand = index && parenthesizedLatex(source, index.end);
-    if (!radicand) continue;
-    result += source.slice(cursor, match.index);
-    result += `\\sqrt[${restoreIndexedRoots(index.body)}]{${restoreIndexedRoots(radicand.body)}}`;
-    cursor = radicand.end;
-    root.lastIndex = cursor;
-  }
-  return result + source.slice(cursor);
-}
-
-/** MathLive-native ASCII→LaTeX so getValue("ascii-math") roundtrips (asciimath2tex uses \\lvert). */
+/** asciimath2tex LaTeX for the field. \lvert/\rvert become pipes so getValue("ascii-math") roundtrips. */
 function asciiMathForMathLive(source) {
-  return restoreIndexedRoots(convertAsciiMathToLatex(parenthesizeFractionNumerators(String(source || "").trim())))
-    .replace(/\*/g, "\\cdot ");
+  return asciiMathToLatex(source)
+    .replace(/\\left\s*\\lvert/gu, "\\left|")
+    .replace(/\\right\s*\\rvert/gu, "\\right|");
+}
+
+const SOURCE_END_MARKER = "\u2316";
+
+/** Put the caret where the next typed character continues the source, even inside a sub/superscript or fence. */
+export function placeCaretAtSourceEnd(field, asciiMath) {
+  field.value = asciiMathForMathLive(`${asciiMath} ${SOURCE_END_MARKER}`);
+  let offset = 0;
+  while (offset <= field.lastOffset && !field.getValue(0, offset, "latex").includes(SOURCE_END_MARKER)) offset += 1;
+  field.value = asciiMathForMathLive(asciiMath);
+  const markerFound = offset <= field.lastOffset;
+  field.position = markerFound ? offset - 1 : -1;
+  if (!markerFound) console.warn(`Math caret marker not found for "${asciiMath.slice(-40)}"; caret placed at formula end`);
 }
 
 export function selectCalculatedSuffix(field, expression, calculation) {
@@ -89,12 +67,13 @@ function shouldKeepMathFocus(field) {
   return false;
 }
 
-function focusMathField(view, pos, commands) {
+function focusMathField(view, pos, commands, caretAtSourceEnd = null) {
   const nodeDom = view.nodeDOM(pos);
   const field = nodeDom?.querySelector?.("math-field");
   if (!field) return false;
   field.focus();
   for (const command of commands) field.executeCommand(command);
+  if (caretAtSourceEnd != null) placeCaretAtSourceEnd(field, caretAtSourceEnd);
   return true;
 }
 
@@ -135,6 +114,10 @@ export function createMathLiveNodeView({ node, view, getPos }) {
     if (nextAsciiMath === lastAsciiMath) return;
     const pos = getPos();
     if (typeof pos !== "number") return;
+    if (!String(nextAsciiMath).trim() && String(field.value).trim()) {
+      console.warn(`Math field has no ASCIIMath form; keeping stored source "${lastAsciiMath}"`);
+      return;
+    }
     if (!String(nextAsciiMath).trim()) {
       field.blur();
       const tr = view.state.tr.delete(pos, pos + currentNode.nodeSize);
@@ -325,14 +308,12 @@ export const MathLiveNavigation = Extension.create({
             const field = nodeDom?.querySelector?.("math-field");
             if (field) {
               field.focus();
-              field.position = -1;
+              placeCaretAtSourceEnd(field, asciiMath);
             }
             return true;
           }
-          const commands = forward
-            ? ["moveToMathfieldStart"]
-            : ["moveToMathfieldEnd"];
-          if (!focusMathField(view, pos, commands)) return false;
+          const commands = forward ? ["moveToMathfieldStart"] : [];
+          if (!focusMathField(view, pos, commands, forward ? null : target.attrs.asciiMath)) return false;
           event.preventDefault();
           return true;
         },

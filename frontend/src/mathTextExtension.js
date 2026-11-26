@@ -4,7 +4,7 @@ import { ReplaceStep } from "@tiptap/pm/transform";
 import { overlayKey } from "./editorKeys.js";
 import { calculateTrailingEquals } from "./mathCompute.js";
 import { classifyMathWithJev } from "./jevMathDetector.js";
-import { selectCalculatedSuffix } from "./mathLiveNodeView.js";
+import { placeCaretAtSourceEnd, selectCalculatedSuffix } from "./mathLiveNodeView.js";
 import { classifyMath, mathFunctions } from "./mathTextDetector.js";
 
 const mathTextKey = new PluginKey("kindredMathText");
@@ -120,10 +120,10 @@ function blockTouchesRanges(pos, node, ranges) {
   return ranges.some((range) => pos <= range.to && end >= range.from);
 }
 
-const TRAILING_OPERATOR = /[=+\-*\/^_<>]\s*$/u;
+const TRAILING_OPERATOR = /[=+\-*<>]\s*$/u;
 const BRACKET_DEPTH_DELTA = { "(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1 };
 const BIG_OPERATOR = /(?:^|[^\p{L}])(?:int|sum|prod|lim)(?![\p{L}])/gu;
-const DANGLING_FUNCTIONS = new Set([...mathFunctions, "prod"]);
+const DANGLING_FUNCTIONS = new Set([...mathFunctions, "prod"].filter((name) => name !== "sqrt"));
 
 function skipLimitAtom(source, index) {
   if (!"([{".includes(source[index])) return index + (source.slice(index).match(/^[^\s^_]+/u)?.[0].length ?? 0);
@@ -132,7 +132,7 @@ function skipLimitAtom(source, index) {
     depth += BRACKET_DEPTH_DELTA[source[i]] ?? 0;
     if (depth === 0) return i + 1;
   }
-  return source.length;
+  return -1;
 }
 
 function endsWithBodylessBigOperator(source) {
@@ -142,18 +142,20 @@ function endsWithBodylessBigOperator(source) {
   for (const marker of ["_", "^"]) {
     while (/\s/u.test(source[index] ?? "")) index += 1;
     if (source[index] === marker) index = skipLimitAtom(source, index + 1);
+    if (index < 0) return false;
   }
   return source.slice(index).trim() === "";
 }
 
-/** True when the formula cannot be finished as written: the user is mid-expression. */
-export function isUnfinishedMath(asciiMath) {
+/**
+ * True when the next typed character belongs at the very end of the rendered formula.
+ * Trailing ^ _ / sqrt and open brackets are excluded: the field drops or restructures the empty slot,
+ * so the end of the field is not where the missing operand goes.
+ */
+export function continuesAtFormulaEnd(asciiMath) {
   const source = String(asciiMath || "").trim();
   if (!source) return false;
   if (TRAILING_OPERATOR.test(source)) return true;
-  let depth = 0;
-  for (const character of source) depth += BRACKET_DEPTH_DELTA[character] ?? 0;
-  if (depth > 0) return true;
   if (DANGLING_FUNCTIONS.has(source.match(/(?:^|[^\p{L}])(\p{L}+)$/u)?.[1])) return true;
   return endsWithBodylessBigOperator(source);
 }
@@ -220,15 +222,16 @@ export function mathNodeTransaction(
       focusWhenUnfinished
       && calculatedResult == null
       && caretFollowsRange(state, replacement)
-      && isUnfinishedMath(replacement.asciiMath)
+      && continuesAtFormulaEnd(replacement.asciiMath)
     ) {
       console.info(`Math caret moved into unfinished formula "${replacement.asciiMath.slice(-40)}"`);
-      focusTarget = { stepsBefore, from: replacement.from };
+      focusTarget = { stepsBefore, from: replacement.from, asciiMath: replacement.asciiMath };
     }
   }
   if (focusTarget) {
     tr.setMeta("focusMathNodeEnd", {
       pos: tr.mapping.slice(focusTarget.stepsBefore).map(focusTarget.from, -1),
+      asciiMath: focusTarget.asciiMath,
     });
   }
   tr.setMeta("mathNodeConversion", true);
@@ -373,7 +376,7 @@ export const MathText = Extension.create({
               if (!field) return;
               field.focus();
               if (pendingSelection.calculation == null) {
-                field.position = -1;
+                placeCaretAtSourceEnd(field, pendingSelection.asciiMath);
                 return;
               }
               selectCalculatedSuffix(
