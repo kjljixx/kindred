@@ -120,7 +120,7 @@ function blockTouchesRanges(pos, node, ranges) {
   return ranges.some((range) => pos <= range.to && end >= range.from);
 }
 
-const TRAILING_OPERATOR = /[=+\-*<>]\s*$/u;
+const TRAILING_OPERATOR = /[=+\-*/^_<>]\s*$/u;
 const BRACKET_DEPTH_DELTA = { "(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1 };
 const BIG_OPERATOR = /(?:^|[^\p{L}])(?:int|sum|prod|lim)(?![\p{L}])/gu;
 const DANGLING_FUNCTIONS = new Set([...mathFunctions, "prod"].filter((name) => name !== "sqrt"));
@@ -149,8 +149,8 @@ function endsWithBodylessBigOperator(source) {
 
 /**
  * True when the next typed character belongs at the very end of the rendered formula.
- * Trailing ^ _ / sqrt and open brackets are excluded: the field drops or restructures the empty slot,
- * so the end of the field is not where the missing operand goes.
+ * Open brackets and a trailing sqrt are excluded: the field restructures them, so the end of the field
+ * is not where the missing operand goes.
  */
 export function continuesAtFormulaEnd(asciiMath) {
   const source = String(asciiMath || "").trim();

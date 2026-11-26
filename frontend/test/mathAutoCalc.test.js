@@ -171,6 +171,7 @@ describe("continuesAtFormulaEnd", () => {
   it.each([
     "x +", "a =", "a <=", "2 *", "x -", "x ->", "p =>", "a <=>", "sin", "x cos",
     "int_0^1", "sum_(n=1)^oo", "lim_(x->0)", "int", "int_(-(pi)/(2))^((pi)/(2))", "prod_(i=1)^n",
+    "x+y^", "x^", "E_", "a/", "1/s^",
   ])("continues at the end of %s", (source) => {
     expect(continuesAtFormulaEnd(source)).toBe(true);
   });
@@ -179,7 +180,7 @@ describe("continuesAtFormulaEnd", () => {
     "x", "pi", "lambda", "42", "E_x", "sin(x)", "f(x) = (a+b)", "|x|", "x^2", "E = mc^2",
     "a/b", "5!", "x'", "dx", "int_0^1 x dx", "sum_(n=1)^3 n", "a, b", "int_0^1 x",
     "E = lambda/(2 pi epsilon_0 r)", "",
-    "x^", "E_", "a/", "1/s^", "sqrt", "x sqrt", "f(", "f(x, ", "(a + b", "sum_(n=1",
+    "sqrt", "x sqrt", "f(", "f(x, ", "(a + b", "sum_(n=1",
   ])("does not continue at the end of %s", (source) => {
     expect(continuesAtFormulaEnd(source)).toBe(false);
   });
