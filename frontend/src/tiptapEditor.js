@@ -1298,23 +1298,32 @@ function createDeletedImageWidget(image) {
   };
 }
 
+/** The top-level block a Diff entry refers to, or null when the editor changed since the entry was computed. */
+function topLevelBlockAt(doc, blockIndex, matches, kind) {
+  const node = blockIndex != null && blockIndex < doc.childCount ? doc.child(blockIndex) : null;
+  if (!node || !matches(node)) {
+    debugEvent("diff", "stale-block-decoration", { kind, blockIndex, childCount: doc.childCount });
+    return null;
+  }
+  let pos = 0;
+  for (let index = 0; index < blockIndex; index++) pos += doc.child(index).nodeSize;
+  return { node, pos };
+}
+
 function appendImageDiffDecorations(doc, decorations, imageDiffs) {
   if (!imageDiffs) return;
-  const added = new Map();
   for (const image of imageDiffs.added || []) {
-    const key = imageKey(image);
-    added.set(key, (added.get(key) || 0) + 1);
-  }
-  doc.descendants((node, pos) => {
-    if (node.type.name !== "image") return;
-    const key = imageKey(node.attrs);
-    const count = added.get(key) || 0;
-    if (!count) return;
-    decorations.push(
-      Decoration.node(pos, pos + node.nodeSize, { class: "diff-image-ins" })
+    const block = topLevelBlockAt(
+      doc,
+      image.blockIndex,
+      (node) => node.type.name === "image" && imageKey(node.attrs) === imageKey(image),
+      "image"
     );
-    added.set(key, count - 1);
-  });
+    if (!block) continue;
+    decorations.push(
+      Decoration.node(block.pos, block.pos + block.node.nodeSize, { class: "diff-image-ins" })
+    );
+  }
   for (const [index, image] of (imageDiffs.deleted || []).entries()) {
     decorations.push(
       Decoration.widget(0, createDeletedImageWidget(image), {
@@ -2209,7 +2218,7 @@ function appendChangedTableCellDecorations(
         createDeletedTableCellWidget(change.beforeHtml),
         {
           side: -1,
-          key: `deleted-table-cell-${tablePos}-${change.rowIndex}-${change.columnIndex}`,
+          key: `deleted-table-cell-${tablePos}-${change.rowIndex}-${change.columnIndex}-${change.beforeRowIndex}-${change.beforeColumnIndex}-${change.beforeHtml}`,
         }
       )
     );
@@ -2235,7 +2244,7 @@ function appendDeletedTableRowDecorations(
         createDeletedTableRowWidget(row.beforeHtml),
         {
           side: -1,
-          key: `deleted-table-row-${tablePos}-${row.beforeIndex}`,
+          key: `deleted-table-row-${tablePos}-${row.beforeIndex}-${row.beforeHtml}`,
         }
       )
     );
@@ -2265,7 +2274,8 @@ function appendDeletedTableColumnDecorations(
   tablePos,
   decorations,
   columns,
-  rows
+  rows,
+  layout
 ) {
   for (const column of columns) {
     if (column.action !== "delete") continue;
@@ -2275,7 +2285,7 @@ function appendDeletedTableColumnDecorations(
       const rowPos = tableRowPos(tableNode, tablePos, row.afterIndex);
       decorations.push(
         Decoration.widget(
-          tableCellPos(rowNode, rowPos, column.insertAt),
+          tableCellPos(rowNode, rowPos, layout[row.afterIndex].insertionIndexes[column.insertAt]),
           createDeletedTableColumnWidget(
             row.beforeIndex == null
               ? ""
@@ -2283,7 +2293,7 @@ function appendDeletedTableColumnDecorations(
           ),
           {
             side: -1,
-            key: `deleted-table-column-${tablePos}-${row.beforeIndex}-${column.beforeIndex}`,
+            key: `deleted-table-column-${tablePos}-${row.beforeIndex}-${column.beforeIndex}-${row.beforeIndex == null ? "" : column.beforeCellsHtml[row.beforeIndex]}`,
           }
         )
       );
@@ -2296,17 +2306,19 @@ function appendInsertedTableColumnDecorations(
   tablePos,
   decorations,
   columns,
-  rows
+  rows,
+  layout
 ) {
   for (const column of columns) {
     if (column.action !== "insert") continue;
     for (const row of rows) {
       if (row.afterIndex == null) continue;
-      const rowNode = tableNode.child(row.afterIndex);
-      if (column.afterIndex >= rowNode.childCount) continue;
-      const rowPos = tableRowPos(tableNode, tablePos, row.afterIndex);
-      const cellNode = rowNode.child(column.afterIndex);
-      const cellPos = tableCellPos(rowNode, rowPos, column.afterIndex);
+      const covering = layout[row.afterIndex].coveringCells[column.afterIndex];
+      if (!covering || covering.rowIndex !== row.afterIndex) continue;
+      const rowNode = tableNode.child(covering.rowIndex);
+      const rowPos = tableRowPos(tableNode, tablePos, covering.rowIndex);
+      const cellNode = rowNode.child(covering.cellIndex);
+      const cellPos = tableCellPos(rowNode, rowPos, covering.cellIndex);
       decorations.push(
         Decoration.node(cellPos, cellPos + cellNode.nodeSize, {
           class: "diff-table-column-ins",
@@ -2319,87 +2331,59 @@ function appendInsertedTableColumnDecorations(
 function appendTableDiffDecorations(doc, decorations, tableDiffs) {
   if (!tableDiffs) return;
 
-  const addedMap = new Map();
-  for (const html of tableDiffs.added || []) {
-    addedMap.set(html, (addedMap.get(html) || 0) + 1);
-  }
+  for (const { blockIndex, html, oldHtml } of tableDiffs.blocks || []) {
+    const block = topLevelBlockAt(doc, blockIndex, (node) => blockToHtml(node) === html, "table");
+    if (!block) continue;
+    const { node, pos } = block;
 
-  const replacementsMap = new Map();
-  for (const rep of tableDiffs.replacements || []) {
-    replacementsMap.set(rep.newHtml, rep.oldHtml);
-  }
-
-  doc.descendants((node, pos) => {
-    if (node.type.name !== "table") return;
-    const html = blockToHtml(node);
-
-    // If this table replaced an older table, render the red deleted table directly above it
-    if (replacementsMap.has(html)) {
-      const oldHtml = replacementsMap.get(html);
-      const tableDiff = diffTable(oldHtml, html);
-      const hasRowChanges = tableDiff.rows.some((row) => row.action !== "equal");
-      const hasColumnChanges = tableDiff.columns.some(
-        (column) => column.action !== "equal"
-      );
-      if (tableDiff.cells.length || hasRowChanges || hasColumnChanges) {
-        appendChangedTableCellDecorations(
-          node,
-          pos,
-          decorations,
-          tableDiff.cells
-        );
-        appendDeletedTableRowDecorations(
-          node,
-          pos,
-          decorations,
-          tableDiff.rows
-        );
-        appendInsertedTableRowDecorations(
-          node,
-          pos,
-          decorations,
-          tableDiff.rows
-        );
-        appendDeletedTableColumnDecorations(
-          node,
-          pos,
-          decorations,
-          tableDiff.columns,
-          tableDiff.rows
-        );
-        appendInsertedTableColumnDecorations(
-          node,
-          pos,
-          decorations,
-          tableDiff.columns,
-          tableDiff.rows
-        );
-      } else {
-        decorations.push(
-          Decoration.widget(pos, createDeletedTableWidget(oldHtml), {
-            side: -1,
-            key: `deleted-table-${pos}`,
-          })
-        );
-      }
-    }
-
-    // Only highlight this table green if it is actually in the added/modified list
-    const count = addedMap.get(html) || 0;
-    if (count > 0 && !replacementsMap.has(html)) {
+    if (oldHtml == null) {
       decorations.push(
         Decoration.node(pos, pos + node.nodeSize, { class: "diff-table-ins" })
       );
-      addedMap.set(html, count - 1);
+      continue;
     }
-  });
+
+    const tableDiff = diffTable(oldHtml, html);
+    const hasRowChanges = tableDiff.rows.some((row) => row.action !== "equal");
+    const hasColumnChanges = tableDiff.columns.some(
+      (column) => column.action !== "equal"
+    );
+    if (tableDiff.cells.length || hasRowChanges || hasColumnChanges) {
+      appendChangedTableCellDecorations(node, pos, decorations, tableDiff.cells);
+      appendDeletedTableRowDecorations(node, pos, decorations, tableDiff.rows);
+      appendInsertedTableRowDecorations(node, pos, decorations, tableDiff.rows);
+      appendDeletedTableColumnDecorations(
+        node,
+        pos,
+        decorations,
+        tableDiff.columns,
+        tableDiff.rows,
+        tableDiff.layout
+      );
+      appendInsertedTableColumnDecorations(
+        node,
+        pos,
+        decorations,
+        tableDiff.columns,
+        tableDiff.rows,
+        tableDiff.layout
+      );
+    } else {
+      decorations.push(
+        Decoration.widget(pos, createDeletedTableWidget(oldHtml), {
+          side: -1,
+          key: `deleted-table-${pos}-${oldHtml}`,
+        })
+      );
+    }
+  }
 
   // Standalone deletes (tables removed without a replacement)
   for (const [index, html] of (tableDiffs.deleted || []).entries()) {
     decorations.push(
       Decoration.widget(0, createDeletedTableWidget(html), {
         side: -1,
-        key: `deleted-table-standalone-${index}`,
+        key: `deleted-table-standalone-${index}-${html}`,
       })
     );
   }
@@ -2465,7 +2449,7 @@ function listItemsWithPositions(list, listPos) {
 }
 
 function listWordDiffParts(oldText, newText) {
-  const tokenize = (value) => String(value || "").match(/\s+|[A-Za-z0-9_]+|[^\w\s]/g) || [];
+  const tokenize = (value) => String(value || "").match(/\s+|[A-Za-z0-9_]+|[^\w\s]/gu) || [];
   const oldTokens = tokenize(oldText);
   const newTokens = tokenize(newText);
   const dp = Array.from({ length: oldTokens.length + 1 }, () =>
@@ -2499,27 +2483,71 @@ function listWordDiffParts(oldText, newText) {
   }, []);
 }
 
+/** Where each own paragraph of a list item starts in the item's own text (nested lists excluded). */
+function ownTextSegments(item) {
+  const segments = [];
+  let start = 0;
+  item.node.forEach((child, offset) => {
+    if (LIST_TYPE_NAMES.has(child.type.name)) return;
+    const projection = projectDocument(child);
+    segments.push({
+      start,
+      end: start + projection.plainLen,
+      childPos: item.pos + 1 + offset,
+      plainToPm: projection.plainToPm,
+    });
+    start += projection.plainLen;
+  });
+  return segments;
+}
+
+function pmPositionInSegment(segment, offset) {
+  const relative = segment.plainToPm[offset] ?? (offset === 0 ? 1 : undefined);
+  if (relative == null) {
+    throw new Error(`list item text offset ${offset} has no editor position in its paragraph`);
+  }
+  return segment.childPos + relative;
+}
+
+function ownTextPmRanges(segments, from, to) {
+  const ranges = [];
+  for (const segment of segments) {
+    const low = Math.max(from, segment.start);
+    const high = Math.min(to, segment.end);
+    if (high <= low) continue;
+    ranges.push({
+      from: pmPositionInSegment(segment, low - segment.start),
+      to: pmPositionInSegment(segment, high - segment.start),
+    });
+  }
+  return ranges;
+}
+
+function ownTextPmPosition(segments, offset) {
+  const segment = segments.find((candidate) => offset <= candidate.end);
+  if (!segment) {
+    throw new Error(`list item text offset ${offset} is past the end of its own text`);
+  }
+  return pmPositionInSegment(segment, offset - segment.start);
+}
+
 function appendListItemTextDiff(item, oldText, newText, decorations, key) {
   if (!item || oldText === newText) return;
-  const parts = listWordDiffParts(oldText, newText);
+  const segments = ownTextSegments(item);
   let currentOffset = 0;
-  for (const [op, text] of parts) {
+  for (const [op, text] of listWordDiffParts(oldText, newText)) {
     if (!text) continue;
     if (op === DIFF_INSERT) {
-      decorations.push(
-        Decoration.inline(
-          item.linePos + 1 + currentOffset,
-          item.linePos + 1 + currentOffset + text.length,
-          { class: "diff-ins" }
-        )
-      );
+      for (const range of ownTextPmRanges(segments, currentOffset, currentOffset + text.length)) {
+        decorations.push(Decoration.inline(range.from, range.to, { class: "diff-ins" }));
+      }
       currentOffset += text.length;
     } else if (op === DIFF_DELETE) {
       decorations.push(
         Decoration.widget(
-          item.linePos + 1 + currentOffset,
+          ownTextPmPosition(segments, currentOffset),
           createDeleteWidget(text),
-          { side: -1, key: `list-del-${key}-${currentOffset}` }
+          { side: -1, key: `list-del-${key}-${currentOffset}-${text}` }
         )
       );
     } else {
@@ -2532,11 +2560,16 @@ function appendListDiffDecorations(doc, decorations, listDiffs, diffsFn) {
   if (!listDiffs) return;
   const renderedLists = new Set();
 
-  doc.descendants((node, pos) => {
-    if (node.type.name !== "bulletList" && node.type.name !== "orderedList") return;
-    const html = blockToHtml(node);
-    const replacement = (listDiffs.replacements || []).find((rep) => rep.newHtml === html);
-    if (!replacement) return;
+  for (const replacement of listDiffs.replacements || []) {
+    if (!replacement.newHtml) continue;
+    const block = topLevelBlockAt(
+      doc,
+      replacement.blockIndex,
+      (candidate) => blockToHtml(candidate) === replacement.newHtml,
+      "list"
+    );
+    if (!block) continue;
+    const { node, pos } = block;
     renderedLists.add(replacement);
     const liveItems = listItemsWithPositions(node, pos);
     const topLevelItems = liveItems.filter((item) => item.depth === 0);
@@ -2591,9 +2624,9 @@ function appendListDiffDecorations(doc, decorations, listDiffs, diffsFn) {
       const depthShift = ghost.oldDepth == null
         ? ghost.shift
         : ghost.oldDepth - (target?.depth ?? 0);
-      decorations.push(Decoration.widget(targetPos, createDeletedListItemWidget(ghost.html, depthShift), { side: -1, key: `deleted-list-item-${ghost.key}` }));
+      decorations.push(Decoration.widget(targetPos, createDeletedListItemWidget(ghost.html, depthShift), { side: -1, key: `deleted-list-item-${ghost.key}-${ghost.html}` }));
     }
-  });
+  }
 
   for (const [index, replacement] of (listDiffs.replacements || []).entries()) {
     if (replacement.newHtml || renderedLists.has(replacement)) continue;
@@ -2601,7 +2634,7 @@ function appendListDiffDecorations(doc, decorations, listDiffs, diffsFn) {
       decorations.push(
         Decoration.widget(0, createDeletedListWidget(replacement.oldHtml), {
           side: -1,
-          key: `deleted-list-standalone-${index}`,
+          key: `deleted-list-standalone-${index}-${replacement.oldHtml}`,
         })
       );
     }
@@ -2759,23 +2792,18 @@ function buildOverlayDecorations(doc, meta, diffsFn) {
   let basePos = 0;
   let curPos = 0;
 
-  const standaloneAddedTables = new Map();
-  for (const html of tableDiffs?.added || []) {
-    standaloneAddedTables.set(html, (standaloneAddedTables.get(html) || 0) + 1);
-  }
-  for (const replacement of tableDiffs?.replacements || []) {
-    const count = standaloneAddedTables.get(replacement.newHtml) || 0;
-    if (count > 1) standaloneAddedTables.set(replacement.newHtml, count - 1);
-    else standaloneAddedTables.delete(replacement.newHtml);
-  }
+  const standaloneAddedTableIndexes = new Set(
+    (tableDiffs?.blocks || [])
+      .filter((block) => block.oldHtml == null)
+      .map((block) => block.blockIndex)
+  );
 
   function deletedTextPosition(pm) {
     let tableStart = null;
-    doc.descendants((node, pos) => {
+    doc.forEach((node, pos, index) => {
       if (node.type.name !== "table") return;
-      if (pm <= pos || pm >= pos + node.nodeSize) return false;
-      if (standaloneAddedTables.has(blockToHtml(node))) tableStart = pos;
-      return false;
+      if (pm <= pos || pm >= pos + node.nodeSize) return;
+      if (standaloneAddedTableIndexes.has(index)) tableStart = pos;
     });
     return tableStart ?? pm;
   }
@@ -2851,7 +2879,7 @@ function buildOverlayDecorations(doc, meta, diffsFn) {
         decorations.push(
           Decoration.widget(pm, createDeleteWidget(data), {
             side: -1,
-            key: `del-${basePos}-${data.length}`,
+            key: `del-${basePos}-${data}`,
           })
         );
       }
@@ -2873,7 +2901,7 @@ function buildOverlayDecorations(doc, meta, diffsFn) {
         Decoration.widget(
           pmPosForPlain(map, from),
           createDeleteWidget("", hunk.oldHtml || ""),
-          { side: -1, key: `fmt-${from}-${to}` }
+          { side: -1, key: `fmt-${from}-${to}-${hunk.oldHtml || ""}` }
         )
       );
     }

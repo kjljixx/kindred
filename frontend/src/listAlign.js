@@ -125,7 +125,7 @@ export function diffList(oldNode, newNode) {
         parent.oldPath.every((value, index) => item.oldPath[index] === value) &&
         parent.newPath.every((value, index) => item.newPath[index] === value)
     );
-    if (descendant) item.action = "equal";
+    if (descendant) item.action = item.oldText === item.newText ? "equal" : "edit";
     else movedParents.push(item);
   }
   return { oldHtml: defaultBlockToHtml(oldNode), newHtml: defaultBlockToHtml(newNode), items };
@@ -150,9 +150,10 @@ export function listDiffsFromAlignOps(
       next.side === "theirs" &&
       isListBlock(next.theirs || next.node)
     ) {
-      replacements.push(
-        diffList(op.base || op.ours, next.theirs || next.node)
-      );
+      replacements.push({
+        ...diffList(op.base || op.ours, next.theirs || next.node),
+        blockIndex: next.theirsIndex,
+      });
       opIndex++;
       continue;
     }
@@ -163,7 +164,7 @@ export function listDiffsFromAlignOps(
         newIndex: item.index,
         ...item,
       }));
-      replacements.push({ oldHtml: "", newHtml: blockToHtml(node), items });
+      replacements.push({ oldHtml: "", newHtml: blockToHtml(node), items, blockIndex: op.theirsIndex });
     } else if (op.type === "delete" && op.side === "theirs" && isListBlock(op.base || op.ours)) {
       const node = op.base || op.ours;
       const items = flattenItems(node).map((item) => ({
@@ -176,7 +177,7 @@ export function listDiffsFromAlignOps(
       const oldHtml = isListBlock(op.base) ? blockToHtml(op.base) : "";
       const newHtml = isListBlock(op.theirs) ? blockToHtml(op.theirs) : "";
       if (oldHtml && newHtml) {
-        replacements.push(diffList(op.base, op.theirs));
+        replacements.push({ ...diffList(op.base, op.theirs), blockIndex: op.theirsIndex });
       } else if (oldHtml) {
         replacements.push({
           oldHtml,
@@ -196,6 +197,7 @@ export function listDiffsFromAlignOps(
             newIndex: item.index,
             ...item,
           })),
+          blockIndex: op.theirsIndex,
         });
       }
     }

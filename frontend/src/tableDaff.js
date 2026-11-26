@@ -22,6 +22,7 @@ function buildTableGrid(table) {
           grid[coveredRow][coveredColumn] = {
             cell,
             anchor: coveredRow === rowIndex && coveredColumn === columnIndex,
+            physicalRow: rowIndex,
             physicalIndex,
           };
         }
@@ -63,13 +64,18 @@ function parseTable(html) {
         { length: width },
         (unused, columnIndex) => grid[rowIndex][columnIndex]?.anchor === false
       ),
-      physicalIndexes: Array.from(
-        { length: width },
-        (unused, columnIndex) =>
-          grid[rowIndex][columnIndex]?.anchor
-            ? grid[rowIndex][columnIndex].physicalIndex
-            : null
-      ),
+      coveringCells: Array.from({ length: width }, (unused, columnIndex) => {
+        const slot = grid[rowIndex][columnIndex];
+        return slot ? { rowIndex: slot.physicalRow, cellIndex: slot.physicalIndex } : null;
+      }),
+      insertionIndexes: Array.from({ length: width + 1 }, (unused, columnIndex) => {
+        let cellsBefore = 0;
+        for (let column = 0; column < columnIndex; column++) {
+          const slot = grid[rowIndex][column];
+          if (slot?.anchor && slot.physicalRow === rowIndex) cellsBefore += 1;
+        }
+        return cellsBefore;
+      }),
     })),
   };
 }
@@ -297,11 +303,15 @@ function diffMatchedRow(beforeTable, afterTable, row, columns) {
     if (!cell || typeof cell !== "object" || !("before" in cell)) continue;
     const column = columns[columnIndex - 1];
     if (!column || column.action !== "equal") continue;
+    const covering = afterTable.rows[row.afterIndex]?.coveringCells[column.afterIndex];
+    if (!covering) {
+      throw new Error(
+        `table diff: after-table row ${row.afterIndex} has no cell covering column ${column.afterIndex}`
+      );
+    }
     changes.push({
-      rowIndex: row.afterIndex,
-      columnIndex:
-        afterTable.rows[row.afterIndex]?.physicalIndexes[column.afterIndex] ??
-        column.afterIndex,
+      rowIndex: covering.rowIndex,
+      columnIndex: covering.cellIndex,
       beforeRowIndex: row.beforeIndex,
       afterRowIndex: row.afterIndex,
       beforeColumnIndex: column.beforeIndex,
@@ -355,7 +365,11 @@ export function diffTable(beforeHtml, afterHtml) {
       (row) => row.cells[column.beforeIndex] || ""
     );
   }
-  return { cells, columns, rows };
+  const layout = afterTable.rows.map(({ coveringCells, insertionIndexes }) => ({
+    coveringCells,
+    insertionIndexes,
+  }));
+  return { cells, columns, rows, layout };
 }
 
 export function parseTableConflicts(value) {

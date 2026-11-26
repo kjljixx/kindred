@@ -53,6 +53,41 @@ describe("diffList", () => {
     expect(items.filter((item) => item.action === "edit")).toHaveLength(1);
     expect(items.filter((item) => item.action === "equal")).toHaveLength(2);
   });
+
+  describe("children of a moved item", () => {
+    const actions = (oldHtml, newHtml) =>
+      diffList(listNodeFromHtml(oldHtml), listNodeFromHtml(newHtml)).items.map((item) => item.action);
+
+    it("stay equal when only the parent moved", () => {
+      expect(actions(
+        "<ul><li><p>One</p></li><li><p>Two</p><ul><li><p>Child</p></li></ul></li></ul>",
+        "<ul><li><p>One</p><ul><li><p>Two</p><ul><li><p>Child</p></li></ul></li></ul></li></ul>"
+      )).toEqual(["equal", "move", "equal"]);
+    });
+
+    it("are edits when their text changed", () => {
+      expect(actions(
+        "<ul><li><p>One</p></li><li><p>Two</p><ul><li><p>Child</p></li></ul></li></ul>",
+        "<ul><li><p>One</p><ul><li><p>Two</p><ul><li><p>Child changed</p></li></ul></li></ul></li></ul>"
+      )).toEqual(["equal", "move", "edit"]);
+    });
+
+    it("are edits when their text was emptied", () => {
+      expect(actions(
+        "<ul><li><p></p></li><li><p></p><ul><li><p>t</p></li></ul></li></ul>",
+        "<ul><li><p></p><ul><li><p></p><ul><li><p></p></li></ul></li></ul></li></ul>"
+      )).toEqual(["equal", "move", "edit"]);
+    });
+
+    it("keep their edit text for the Diff overlay", () => {
+      const { items } = diffList(
+        listNodeFromHtml("<ul><li><p>Two</p><ul><li><p>Child</p></li></ul></li></ul>"),
+        listNodeFromHtml("<ul><li><p>Intro</p></li><li><p>Two</p><ul><li><p>Child changed</p></li></ul></li></ul>")
+      );
+      expect(items.filter((item) => item.action === "edit").map((item) => [item.oldText, item.newText]))
+        .toContainEqual(["Child", "Child changed"]);
+    });
+  });
 });
 
 describe("createListReviewConflict", () => {

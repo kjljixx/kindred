@@ -282,6 +282,7 @@ function nodesEqualHtml(a, b) {
  * Align three docs → path-addressed ops.
  *
  * Op shapes:
+ * Every op carries theirsIndex: the block's index in theirsDoc, or null when theirs has no such block.
  * - { type:'equal', path, level:'block', node }
  * - { type:'replace', path, level:'block', base, ours, theirs }
  * - { type:'insert', path, level:'block', side:'ours'|'theirs'|'both', node, ours?, theirs? }
@@ -344,7 +345,8 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
     for (const g of gapOps) {
       if (g.type === "equal") {
         const ours = oursBlocks[oIns[g.aIndex].sideIndex];
-        const theirs = theirsBlocks[tIns[g.bIndex].sideIndex];
+        const theirsIndex = tIns[g.bIndex].sideIndex;
+        const theirs = theirsBlocks[theirsIndex];
         if (sameNode(ours, theirs) || nodesEqualHtml(ours, theirs)) {
           ops.push({
             type: "insert",
@@ -354,6 +356,7 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
             node: ours,
             ours,
             theirs,
+            theirsIndex,
             review,
           });
         } else {
@@ -364,6 +367,7 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
             base: null,
             ours,
             theirs,
+            theirsIndex,
             review,
           });
         }
@@ -376,10 +380,12 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
           side: "ours",
           node: ours,
           ours,
+          theirsIndex: null,
           review,
         });
       } else {
-        const theirs = theirsBlocks[tIns[g.bIndex].sideIndex];
+        const theirsIndex = tIns[g.bIndex].sideIndex;
+        const theirs = theirsBlocks[theirsIndex];
         ops.push({
           type: "insert",
           path: nextPath("block"),
@@ -387,6 +393,7 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
           side: "theirs",
           node: theirs,
           theirs,
+          theirsIndex,
           review,
         });
       }
@@ -416,6 +423,7 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
           base,
           ours,
           theirs,
+          theirsIndex: ti,
           review,
         });
       } else {
@@ -426,6 +434,7 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
           base,
           ours,
           theirs,
+          theirsIndex: ti,
           review,
         });
       }
@@ -437,6 +446,7 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
         side: "theirs",
         base,
         ours,
+        theirsIndex: null,
         review,
       });
     } else if (!ours && theirs) {
@@ -447,6 +457,7 @@ export function alignDocs(baseDoc, oursDoc, theirsDoc, options = {}) {
         side: "ours",
         base,
         theirs,
+        theirsIndex: ti,
         review,
       });
     }

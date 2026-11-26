@@ -35,12 +35,14 @@ import { bindLongPress } from "./longPress.js";
 import { loadColoris, loadHtmlDiff, preloadOptionalAssets } from "./optionalAssets.js";
 import { warmPopularGoogleFonts } from "./fontCatalog.js";
 import { alignTwoWay } from "./docAlign.js";
-import { htmlToDoc, docToPlainText, htmlToPlainText, normalizeDoc, blockToHtml, isStructuralBlock, isTableBlock, stripKindredProtocol } from "./kindredSchema.js";
+import { htmlToDoc, docToPlainText, htmlToPlainText, normalizeDoc, blockToHtml, stripKindredProtocol } from "./kindredSchema.js";
 import { listDiffsFromAlignOps, resolveListConflictHtml, resolveAllListConflicts } from "./listAlign.js";
 import * as markdownWasm from "markdown-wasm";
 import DOMPurify from "dompurify";
 import { createAnchorPlaceholders, createChatMarkdownStream, refreshChatAnchors, renderChatAnchor, renderReplacedSuggestion } from "./chatStreamMarkdown.js";
 import { suggestionDiffParts } from "./suggestionDiff.js";
+import { createDiffs, imageDiffsFromOps, tableDiffsFromOps, DIFF_INSERT, DIFF_DELETE } from "./diffProjection.js";
+import { wordDiffParts } from "./wordDiff.js";
 import {
   buildProseMirrorToGoogleDocsPositionMap,
   compareGoogleDocumentToEditorDoc,
@@ -91,9 +93,6 @@ import {
 import { suggestFolderWithJev } from "./jevFolderSuggester.js";
 
 (() => {
-  const DIFF_EQUAL = 0;
-  const DIFF_INSERT = 1;
-  const DIFF_DELETE = -1;
   const SAVE_DEBOUNCE_MS = 250;
   const UI_STATE_DEBOUNCE_MS = 300;
   let store = null;
@@ -224,11 +223,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     "the requested character range is invalid",
     "suggestion could not be safely located in the current draft",
   ]);
-  // HtmlDiff treats "<...>" as tags; shield raw "<" in plain text.
-  const HTMLDIFF_LT = "\uE000";
-  const HTMLDIFF_ACTION = { equal: 0, delete: 1, insert: 2, none: 3, replace: 4 };
-  let diffsCacheKey = null;
-  let diffsCacheParts = null;
+  const diffs = createDiffs({ wordDiffParts, setStatus: (message, level) => setStatus(message, level) });
   let statusDiffLoading = false;
 
   /** History overlay baseline (previous commit plain); not analysis. */
@@ -711,66 +706,6 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     }
   }
 
-  function imageInfo(node) {
-    if (node?.type !== "image" || !node.attrs?.src) return null;
-    return {
-      src: node.attrs.src,
-      alt: node.attrs.alt || "",
-      title: node.attrs.title || "",
-    };
-  }
-
-  function sameImage(a, b) {
-    return a?.src === b?.src && a?.alt === b?.alt && a?.title === b?.title;
-  }
-
-  function imageDiffsFromOps(ops) {
-    const added = [];
-    const deleted = [];
-    for (const op of ops) {
-      const base = imageInfo(op.base);
-      const current = imageInfo(op.theirs || op.node);
-      if (op.type === "insert" && op.side === "theirs" && current) {
-        added.push(current);
-      } else if (op.type === "delete" && op.side === "theirs" && base) {
-        deleted.push(base);
-      } else if (op.type === "replace" && !sameImage(base, current)) {
-        if (base) deleted.push(base);
-        if (current) added.push(current);
-      }
-    }
-    return added.length || deleted.length ? { added, deleted } : null;
-  }
-
-  function tableDiffsFromOps(ops) {
-    const added = [];
-    const deleted = [];
-    const replacements = [];
-  
-    for (const op of ops) {
-      if (op.type === "insert" && op.side === "theirs" && isTableBlock(op.theirs || op.node)) {
-        added.push(blockToHtml(op.theirs || op.node));
-      } else if (op.type === "delete" && op.side === "theirs" && isTableBlock(op.base || op.ours)) {
-        deleted.push(blockToHtml(op.base || op.ours));
-      } else if (op.type === "replace" && (isTableBlock(op.base) || isTableBlock(op.theirs))) {
-        const oldHtml = isTableBlock(op.base) ? blockToHtml(op.base) : "";
-        const newHtml = isTableBlock(op.theirs) ? blockToHtml(op.theirs) : "";
-        if (oldHtml && newHtml) {
-          replacements.push({ oldHtml, newHtml });
-          added.push(newHtml);
-        } else if (oldHtml) {
-          deleted.push(oldHtml);
-        } else if (newHtml) {
-          added.push(newHtml);
-        }
-      }
-    }
-  
-    return added.length || deleted.length || replacements.length
-      ? { added, deleted, replacements }
-      : null;
-  }
-  
   function listDiffsFromOps(ops) {
     return listDiffsFromAlignOps(ops);
   }
@@ -3499,130 +3434,6 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     focusEditorSoon();
   }
 
-  function protectLt(s) {
-    return s.replace(/</g, HTMLDIFF_LT);
-  }
-
-  function unprotectLt(s) {
-    return s.replaceAll(HTMLDIFF_LT, "<");
-  }
-
-  function joinWords(words, start, end) {
-    return unprotectLt(words.slice(start, end).join(""));
-  }
-
-  /** Glue between word edits: whitespace / punctuation only (no letters or digits). */
-  function isShortEqual(text) {
-    return text.length > 0 && text.length <= 16 && !/[\p{L}\p{N}]/u.test(text);
-  }
-
-  function changeTexts(run) {
-    let del = "";
-    let ins = "";
-    for (const [op, data] of run) {
-      if (op === DIFF_DELETE) del += data;
-      else if (op === DIFF_INSERT) ins += data;
-    }
-    return { del, ins };
-  }
-
-  function flattenChangeRun(run) {
-    const { del, ins } = changeTexts(run);
-    const out = [];
-    if (del) out.push([DIFF_DELETE, del]);
-    if (ins) out.push([DIFF_INSERT, ins]);
-    return out;
-  }
-
-  /** Merge change hunks split only by short equals into one phrase-level replace. */
-  function coalesceShortEquals(parts) {
-    const out = [];
-    let i = 0;
-    while (i < parts.length) {
-      if (parts[i][0] === DIFF_EQUAL) {
-        out.push(parts[i]);
-        i++;
-        continue;
-      }
-  
-      let run = [];
-      while (i < parts.length && parts[i][0] !== DIFF_EQUAL) {
-        run.push(parts[i]);
-        i++;
-      }
-  
-      while (
-        i < parts.length &&
-        parts[i][0] === DIFF_EQUAL &&
-        isShortEqual(parts[i][1]) &&
-        i + 1 < parts.length &&
-        parts[i + 1][0] !== DIFF_EQUAL
-      ) {
-        const eq = parts[i][1];
-        i++;
-        const next = [];
-        while (i < parts.length && parts[i][0] !== DIFF_EQUAL) {
-          next.push(parts[i]);
-          i++;
-        }
-        const L = changeTexts(run);
-        const R = changeTexts(next);
-        
-        // eq was equal on both sides, so include it in both del (base) and ins (current)
-        let del = L.del + eq + R.del;
-        let ins = L.ins + eq + R.ins;
-  
-        run = [];
-        if (del) run.push([DIFF_DELETE, del]);
-        if (ins) run.push([DIFF_INSERT, ins]);
-      }
-  
-      out.push(...flattenChangeRun(run));
-    }
-    return out;
-  }
-
-  function wordDiffParts(oldText, newText) {
-    if (oldText === newText) {
-      return newText ? [[DIFF_EQUAL, newText]] : [];
-    }
-    const hd = new HtmlDiff(protectLt(oldText), protectLt(newText));
-    hd.splitInputsIntoWords();
-    hd.matchGranularity = Math.min(4, hd.oldWords.length, hd.newWords.length);
-    const ops = hd.operations();
-    const parts = [];
-    for (const opp of ops) {
-      const action = opp.action;
-      if (action === HTMLDIFF_ACTION.none) continue;
-      if (action === HTMLDIFF_ACTION.equal) {
-        parts.push([
-          DIFF_EQUAL,
-          joinWords(hd.newWords, opp.startInNew, opp.endInNew),
-        ]);
-      } else if (action === HTMLDIFF_ACTION.delete) {
-        parts.push([
-          DIFF_DELETE,
-          joinWords(hd.oldWords, opp.startInOld, opp.endInOld),
-        ]);
-      } else if (action === HTMLDIFF_ACTION.insert) {
-        parts.push([
-          DIFF_INSERT,
-          joinWords(hd.newWords, opp.startInNew, opp.endInNew),
-        ]);
-      } else if (action === HTMLDIFF_ACTION.replace) {
-        parts.push([
-          DIFF_DELETE,
-          joinWords(hd.oldWords, opp.startInOld, opp.endInOld),
-        ]);
-        parts.push([
-          DIFF_INSERT,
-          joinWords(hd.newWords, opp.startInNew, opp.endInNew),
-        ]);
-      }
-    }
-    return coalesceShortEquals(parts);
-  }
-
   function chatSuggestionDiffParts(original, replacement) {
     if (typeof HtmlDiff === "undefined") {
       console.debug("kindred: suggestion diff skipped (HtmlDiff not loaded yet)");
@@ -3630,153 +3441,6 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       return null;
     }
     return suggestionDiffParts(original, replacement, wordDiffParts);
-  }
-
-  /** Project AST ops → plain DIFF parts (shape from aligner; words inside replace). */
-  function diffsFromAstOps(ops) {
-    const parts = [];
-    let firstCurrent = true;
-    let firstBase = true;
-  
-    for (const op of ops) {
-      if (op.type === "equal") {
-        const text = docToPlainText(op.node);
-        if (!text) continue; // Skip empty blocks so no phantom \n\n is added
-  
-        if (!firstCurrent) parts.push([DIFF_EQUAL, "\n\n"]);
-        firstCurrent = false;
-        firstBase = false;
-        parts.push([DIFF_EQUAL, text]);
-        continue;
-      }
-  
-      if (op.type === "replace") {
-        const oldT = docToPlainText(op.base || op.ours);
-        const newT = docToPlainText(op.theirs);
-        if (!oldT && !newT) continue;
-  
-        if (isStructuralBlock(op.ours || op.theirs || op.base)) {
-          if (!firstCurrent && newT) parts.push([DIFF_EQUAL, "\n\n"]);
-          if (newT) {
-            firstCurrent = false;
-            parts.push([DIFF_EQUAL, newT]);
-          }
-          firstBase = false;
-          continue;
-        }
-  
-        // If new text was emptied, treat it as a delete
-        if (oldT && !newT) {
-          if (!firstBase) parts.push([DIFF_DELETE, "\n\n"]);
-          firstBase = false;
-          parts.push([DIFF_DELETE, oldT]);
-          continue;
-        }
-  
-        if (!firstCurrent) parts.push([DIFF_EQUAL, "\n\n"]);
-        firstCurrent = false;
-        firstBase = false;
-        const inner = wordDiffParts(oldT, newT);
-        if (inner.length) parts.push(...inner);
-        else if (newT) parts.push([DIFF_EQUAL, newT]);
-        continue;
-      }
-  
-      if (op.type === "insert") {
-        const text = docToPlainText(op.theirs || op.node);
-        if (!text) continue;
-  
-        if (!firstCurrent) parts.push([DIFF_INSERT, "\n\n"]);
-        firstCurrent = false;
-  
-        if (isStructuralBlock(op.theirs || op.node)) {
-          parts.push([DIFF_EQUAL, text]);
-        } else {
-          parts.push([DIFF_INSERT, text]);
-        }
-        continue;
-      }
-  
-      if (op.type === "delete") {
-        if (isStructuralBlock(op.base || op.ours)) {
-          continue;
-        }
-        if (op.side === "theirs") {
-          const text = docToPlainText(op.base || op.ours);
-          if (!text) continue;
-  
-          if (!firstBase) parts.push([DIFF_DELETE, "\n\n"]);
-          firstBase = false;
-          parts.push([DIFF_DELETE, text]);
-        } else if (op.side === "ours") {
-          const text = docToPlainText(op.theirs || op.base);
-          if (!text) continue;
-  
-          if (!firstCurrent) parts.push([DIFF_INSERT, "\n\n"]);
-          firstCurrent = false;
-          parts.push([DIFF_INSERT, text]);
-        }
-      }
-    }
-  
-    return parts;
-  }
-
-  function diffs(baselineText, current, baseDoc, currentDoc) {
-    const key = baselineText + "\0" + current;
-    if (diffsCacheKey === key) {
-      debugEvent("diff", "cache-hit", { baselineText, current, parts: diffsCacheParts });
-      return diffsCacheParts;
-    }
-
-    debugEvent("diff", "start", {
-      baselineText,
-      current,
-      hasBaseDoc: Boolean(baseDoc),
-      hasCurrentDoc: Boolean(currentDoc),
-    });
-    let parts;
-    if (baseDoc && currentDoc) {
-      try {
-        const ops = alignTwoWay(baseDoc, currentDoc);
-        parts = diffsFromAstOps(ops);
-        // Guard: if AST projection disagrees with plain equality, fall back.
-        const projectedCurrent = parts
-          .filter(([op]) => op !== DIFF_DELETE)
-          .map(([, text]) => text)
-          .join("")
-          .replace(/\u00a0/g, " ");
-        
-        const exactCurrent = String(current || "")
-          .replace(/\u00a0/g, " ");
-        
-        if (projectedCurrent !== exactCurrent) {
-          debugEvent("diff", "ast-projection-mismatch", {
-            projectedCurrent,
-            current: exactCurrent,
-            projectedLength: projectedCurrent.length,
-            currentLength: exactCurrent.length,
-            delta: exactCurrent.length - projectedCurrent.length,
-          });
-        
-          parts = null;
-        } else {
-          debugEvent("diff", "strategy", { type: "ast", opCount: ops.length });
-        }
-      } catch (error) {
-        debugEvent("diff", "ast-error", { message: String(error?.message || error) });
-        parts = null;
-      }
-    }
-
-    if (!parts) {
-      setStatus("ast doc mismatch; check console", "danger");
-    }
-
-    debugEvent("diff", "result", { partCount: parts.length, parts });
-    diffsCacheKey = key;
-    diffsCacheParts = parts;
-    return parts;
   }
 
   function workingTreeChangeCounts() {
