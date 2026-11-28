@@ -5,22 +5,14 @@ Look into speed improvements; O(1) typing latency, other speed/memory improvemen
 
 Editor
 - Jev powered smart navigation outline
-- Prose linting
+- auto-titling
+- Prose linting (harper)
 - Somehow detect if what got pasted in was code or text? and maybe do syntax highlighting accordingly?
-- Left margin for editor
-- Fix selected a section of text and then typing to replace it not working
-
-Chat
-- Inline Comments
-- speed improvements
-- Horizontal chatting & message chunks
-- RAG message stacks
-- Revamp UI overall
 
 Git
 - Staging
 - Look at git-appraise implementation for comments (or maybe tiptap comments are possible?)
-- Review/Merge mode with arrow keys and enter?
+- have Diff take over review/merge functionality
 
 Import/Export
 - From Google Drive
@@ -29,3 +21,5 @@ Import/Export
 
 Syncing
 - Sync to central server
+
+-Update HELP.html
