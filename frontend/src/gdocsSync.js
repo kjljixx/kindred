@@ -365,7 +365,10 @@ export function googleDocumentToKindredHtml(document) {
     }
   });
   source.body.querySelectorAll("p, li, h1, h2, h3, h4, h5, h6").forEach((block) => {
-    const walker = source.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    const walker = source.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
+      acceptNode: (text) => text.parentElement.closest("p, li, h1, h2, h3, h4, h5, h6") === block
+        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT,
+    });
     let firstText = null;
     let finalText = null;
     while (walker.nextNode()) {

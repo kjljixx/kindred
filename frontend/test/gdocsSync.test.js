@@ -2376,6 +2376,12 @@ describe("list pull and font cleanup", () => {
     expect(compareWithEditorHtml(googleDocument, editorHtml).matches).toBe(true);
   });
 
+  it("keeps trailing and leading spaces of a list item that has a nested list", () => {
+    const googleDocument = googleListDocument([[0, " parent "], [1, "child"]]);
+    expect(googleDocumentToKindredHtml(googleDocument)).toContain("<p>&nbsp;parent&nbsp;</p>");
+    expect(compareWithEditorHtml(googleDocument, googleDocumentToKindredHtml(googleDocument)).matches).toBe(true);
+  });
+
   describe("explicit Arial", () => {
     const fontFamiliesIn = (editor) => {
       const families = [];
