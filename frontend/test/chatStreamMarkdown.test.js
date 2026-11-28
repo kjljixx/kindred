@@ -210,6 +210,25 @@ describe("streaming chat Markdown", () => {
       expect(node.querySelector("ins, del")).toBeNull();
     });
 
+    it("makes every chip atomic for caret navigation, including unlocated and applied ones", () => {
+      expect(renderChatAnchor(info, 2, () => location, diffParts).getAttribute("contenteditable")).toBe("false");
+      expect(renderChatAnchor(info, 2, () => null, diffParts).getAttribute("contenteditable")).toBe("false");
+      expect(renderReplacedSuggestion("old", "new", () => null).getAttribute("contenteditable")).toBe("false");
+    });
+
+    it("makes the struck-through text the apply button for a pure deletion", () => {
+      const deletion = { ...info, anchor: { ...info.anchor, replacement: "" } };
+      const node = renderChatAnchor(deletion, 2, () => location, () => null);
+
+      expect(node.querySelector('[data-chat-action="current"]')).toBeNull();
+      const apply = node.querySelector('[data-chat-action="suggest"]');
+      expect(node.querySelectorAll("[data-chat-action]")).toHaveLength(1);
+      expect(apply.textContent).toBe("old words here");
+      expect(apply.classList.contains("suggestion-current")).toBe(true);
+      expect(apply.dataset).toMatchObject({ start: "3", end: "17", msgIndex: "2", preview: "replacement" });
+      expect(apply.getAttribute("data-replacement")).toBe("");
+    });
+
     it("shows an inert diff when the suggestion cannot be located", () => {
       const node = renderChatAnchor(info, 2, () => null, diffParts);
 

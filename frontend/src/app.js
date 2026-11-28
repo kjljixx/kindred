@@ -3871,9 +3871,12 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     const selectedStart = textOffset(body, selected.startContainer, selected.startOffset);
     const selectedEnd = textOffset(body, selected.endContainer, selected.endOffset);
     const text = plainText(body);
+    const wholeChip = selectedChip();
     const chipStart = chipOf(selected.startContainer);
     let anchor;
-    if (chipStart && (selected.collapsed || chipStart === chipOf(selected.endContainer))) {
+    if (wholeChip) {
+      anchor = chipTextBounds(body, wholeChip);
+    } else if (chipStart && (selected.collapsed || chipStart === chipOf(selected.endContainer))) {
       anchor = chipTextBounds(body, chipStart);
     } else if (selected.collapsed) {
       anchor = sentenceAt(body, selectedStart);
@@ -5608,8 +5611,14 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     void sendChat();
   });
 
+  const CHAT_CHIP_SELECTOR = ".chat-mention, .chat-suggestion";
+
+  function chatChipAction(chip) {
+    return chip?.querySelector('[data-chat-action="suggest"], [data-chat-action="mention"]') || null;
+  }
+
   feedbackEl.addEventListener("click", (e) => {
-    const button = e.target.closest("[data-chat-action]");
+    const button = chatChipAction(e.target.closest(CHAT_CHIP_SELECTOR)) || e.target.closest("[data-chat-action]");
     if (!button || !feedbackEl.contains(button)) return;
 
     const action = button.dataset.chatAction;
@@ -5665,14 +5674,15 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   }
 
   feedbackEl.addEventListener("pointerover", (e) => {
-    const button = e.target.closest("[data-preview]");
-    if (!button || !feedbackEl.contains(button) || chatBusy) return;
+    const chip = e.target.closest(CHAT_CHIP_SELECTOR);
+    const button = chatChipAction(chip);
+    if (!button || !feedbackEl.contains(chip) || chip.contains(e.relatedTarget) || chatBusy) return;
     previewChatAnchor(button);
   });
 
   feedbackEl.addEventListener("pointerout", (e) => {
-    const button = e.target.closest("[data-preview]");
-    if (!button || !feedbackEl.contains(button) || button.contains(e.relatedTarget)) return;
+    const chip = e.target.closest(CHAT_CHIP_SELECTOR);
+    if (!chatChipAction(chip) || !feedbackEl.contains(chip) || chip.contains(e.relatedTarget)) return;
     clearSuggestionPreview();
   });
 
@@ -5746,12 +5756,100 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     return element?.closest(".chat-thinking") || null;
   }
 
+  const ARROW_MOVES = {
+    ArrowLeft: { forward: false },
+    ArrowRight: { forward: true },
+    ArrowUp: { forward: false },
+    ArrowDown: { forward: true },
+  };
+
+  function childIndex(node) {
+    return Array.prototype.indexOf.call(node.parentNode.childNodes, node);
+  }
+
+  function rangeContainsNode(range, node) {
+    const index = childIndex(node);
+    return range.comparePoint(node.parentNode, index) === 0 && range.comparePoint(node.parentNode, index + 1) === 0;
+  }
+
   function selectedChip() {
     const selection = window.getSelection();
     if (!selection?.rangeCount || !feedbackEl.contains(selection.anchorNode)) return null;
-    const element = selection.anchorNode.nodeType === 1 ? selection.anchorNode : selection.anchorNode.parentElement;
-    const chip = element?.closest(".chat-mention, .chat-suggestion");
-    return chip?.querySelector("[data-chat-action]") ? chip : null;
+    const range = selection.getRangeAt(0);
+    const scope = range.commonAncestorContainer;
+    const root = scope.nodeType === 1 ? scope : scope.parentElement;
+    const enclosing = root?.closest(CHAT_CHIP_SELECTOR);
+    if (selection.isCollapsed) return enclosing || null;
+    const chips = enclosing ? [enclosing] : [...(root?.querySelectorAll(CHAT_CHIP_SELECTOR) || [])];
+    const squash = (text) => text.replace(/\s/g, "");
+    return chips.find((chip) => rangeContainsNode(range, chip) && squash(range.toString()) === squash(chip.textContent)) || null;
+  }
+
+  function chipBetween(from, to, forward) {
+    const [low, high] = from.compareBoundaryPoints(Range.START_TO_START, to) <= 0 ? [from, to] : [to, from];
+    const span = document.createRange();
+    span.setStart(low.startContainer, low.startOffset);
+    span.setEnd(high.startContainer, high.startOffset);
+    const crossed = [...feedbackEl.querySelectorAll(CHAT_CHIP_SELECTOR)].filter((chip) => rangeContainsNode(span, chip));
+    return (forward ? crossed[0] : crossed.at(-1)) || null;
+  }
+
+  function chipBesideCaret(range) {
+    const { startContainer: node, startOffset: offset } = range;
+    const neighbors = node.nodeType === Node.TEXT_NODE
+      ? [offset === 0 ? node.previousSibling : null, offset === node.length ? node.nextSibling : null]
+      : [node.childNodes[offset - 1], node.childNodes[offset]];
+    return neighbors.find((neighbor) => neighbor?.matches?.(CHAT_CHIP_SELECTOR)) || null;
+  }
+
+  function selectChipAfterMove(forward) {
+    const selection = window.getSelection();
+    if (!selection.rangeCount || !selection.isCollapsed) return;
+    const before = selection.getRangeAt(0).cloneRange();
+    requestAnimationFrame(() => {
+      const after = selection.rangeCount && selection.isCollapsed ? selection.getRangeAt(0) : null;
+      if (!after || !feedbackEl.contains(after.startContainer)) return;
+      const caretParent = after.startContainer.nodeType === Node.ELEMENT_NODE ? after.startContainer : after.startContainer.parentElement;
+      const chip = caretParent?.closest(CHAT_CHIP_SELECTOR) || chipBetween(before, after, forward) || chipBesideCaret(after);
+      if (!chip) return;
+      const range = document.createRange();
+      range.selectNode(chip);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      console.debug("kindred: arrow key selected chip", { forward, text: chip.textContent.slice(0, 40) });
+    });
+  }
+
+  function adjacentEditableText(chip, forward) {
+    const walker = document.createTreeWalker(feedbackEl.querySelector(".chat-thread"), NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) =>
+        node.data.trim() && !node.parentElement.closest("[contenteditable='false']")
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_REJECT,
+    });
+    let previous = null;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (chip.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING) return forward ? node : previous;
+      previous = node;
+    }
+    return forward ? null : previous;
+  }
+
+  function leaveChip(chip, { forward }) {
+    const text = adjacentEditableText(chip, forward);
+    if (!text) {
+      const toComposer = forward && !chatInput.disabled;
+      console.debug("kindred: arrow key at last chip, no text beyond", { forward, toComposer });
+      if (toComposer) chatInput.focus();
+      return;
+    }
+    const range = document.createRange();
+    range.setStart(text, forward ? 0 : text.length);
+    range.collapse(true);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    console.debug("kindred: arrow key left chip", { forward });
   }
 
   let previewedChip = null;
@@ -5767,8 +5865,8 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     previewedChip = chip;
     if (!chip) {
       clearSuggestionPreview();
-    } else if (!chatBusy) {
-      previewChatAnchor(chip.querySelector('[data-preview="replacement"]') || chip.querySelector("[data-preview]"));
+    } else if (!chatBusy && chatChipAction(chip)) {
+      previewChatAnchor(chatChipAction(chip));
     }
   }
 
@@ -5796,8 +5894,11 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     });
     let lastText = null;
     while (walker.nextNode()) lastText = walker.currentNode;
+    const lastChip = [...lastBody.querySelectorAll(CHAT_CHIP_SELECTOR)].at(-1);
     const range = document.createRange();
-    if (lastText) {
+    if (lastChip && (!lastText || lastText.compareDocumentPosition(lastChip) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      range.selectNode(lastChip);
+    } else if (lastText) {
       range.setStart(lastText, lastText.textContent.length);
       range.collapse(true);
     } else {
@@ -5876,14 +5977,24 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
       }
       return;
     }
+    const arrowMove = ARROW_MOVES[e.key];
+    if (arrowMove && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+      const arrowChip = selectedChip();
+      if (arrowChip) {
+        e.preventDefault();
+        leaveChip(arrowChip, arrowMove);
+        return;
+      }
+      selectChipAfterMove(arrowMove.forward);
+    }
     const thinking = e.key === "Tab" ? selectedThinking() : null;
-    const chip = e.key === "Enter" && !e.shiftKey ? selectedChip() : null;
+    const chip = e.key === "Enter" && !e.shiftKey ? chatChipAction(selectedChip()) : null;
     if (thinking) {
       e.preventDefault();
       toggleThinking(Number(chatMessageAt(thinking).dataset.msgIndex));
     } else if (chip) {
       e.preventDefault();
-      chip.querySelector('[data-chat-action="suggest"], [data-chat-action="mention"]').click();
+      chip.click();
     } else if (e.key === "Escape" && editingChatMessage) {
       e.preventDefault();
       cancelChatEdit();

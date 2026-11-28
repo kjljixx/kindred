@@ -2596,6 +2596,23 @@ button.pane-title {
   cursor: pointer;
 }
 
+.chat-mention,
+.chat-suggestion {
+  caret-color: transparent;
+}
+
+.chat-mention:has([data-chat-action]),
+.chat-suggestion:has([data-chat-action]) {
+  cursor: pointer;
+}
+
+.chat-mention ::selection,
+.chat-suggestion ::selection,
+.chat-mention::selection,
+.chat-suggestion::selection {
+  background: transparent;
+}
+
 .chat-mention.has-caret,
 .chat-suggestion.has-caret,
 .chat-thinking.has-caret .chat-thinking-label {

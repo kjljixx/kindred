@@ -42,6 +42,7 @@ function appendStaticSuggestion(wrapper, original, replacement, diffParts) {
 export function renderReplacedSuggestion(original, replacement, diffParts) {
   const wrapper = document.createElement("span");
   wrapper.className = "chat-suggestion";
+  wrapper.setAttribute("contenteditable", "false");
   appendStaticSuggestion(wrapper, original, replacement, diffParts);
   return wrapper;
 }
@@ -53,6 +54,7 @@ export function renderChatAnchor({ anchor, kind, token }, msgIndex, resolveAncho
   wrapper.className = suggestion ? "chat-suggestion" : "chat-mention";
   wrapper.dataset.chatAnchorInfo = encodeURIComponent(JSON.stringify({ anchor, kind, token }));
   wrapper.dataset.msgIndex = String(msgIndex);
+  wrapper.setAttribute("contenteditable", "false");
   if (!location) {
     wrapper.classList.add("suggestion-static");
     if (suggestion) {
@@ -83,14 +85,17 @@ export function renderChatAnchor({ anchor, kind, token }, msgIndex, resolveAncho
     wrapper.append(button("mention", location.original));
     return wrapper;
   }
-  const parts = diffParts?.(location.original, anchor.replacement);
-  const replacement = button("suggest", parts ? "" : anchor.replacement, parts ? "suggestion-diff" : "");
+  const deletion = anchor.replacement === "";
+  const parts = deletion ? null : diffParts?.(location.original, anchor.replacement);
+  const replacement = deletion
+    ? button("suggest", location.original, "suggestion-current")
+    : button("suggest", parts ? "" : anchor.replacement, parts ? "suggestion-diff" : "");
   replacement.dataset.msgIndex = String(msgIndex);
   replacement.dataset.replacement = anchor.replacement;
   if (parts) {
     wrapper.classList.add("chat-suggestion-diff");
     appendDiffParts(replacement, parts);
-  } else {
+  } else if (!deletion) {
     wrapper.append(button("current", location.original, "suggestion-current"));
   }
   wrapper.append(replacement);
