@@ -16,13 +16,14 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
 
 from kindred.chat import CODEX_MODEL, CODEX_MODEL_PREFIX, DEFAULT_MODEL, chat_draft_stream
+from kindred.google_oauth_page import render_oauth_result_page
 from kindred.google_sessions import GoogleSessionStore, SESSION_MAX_AGE_S
 from kindred.tracing import configure_tracing
 
@@ -518,12 +519,29 @@ async def google_oauth_start(request: Request) -> RedirectResponse:
   return response
 
 
-@app.get("/api/google-docs/oauth/callback")
-async def google_oauth_callback(request: Request, code: str, state: str) -> str:
+def oauth_result_response(kind: str, email: str | None = None) -> HTMLResponse:
+  return HTMLResponse(
+    render_oauth_result_page(kind, email),
+    status_code=200 if kind == "success" else 400,
+    headers={"Cache-Control": "no-store"},
+  )
+
+
+@app.get("/api/google-docs/oauth/callback", response_class=HTMLResponse)
+async def google_oauth_callback(
+  request: Request,
+  code: str | None = None,
+  state: str | None = None,
+  error: str | None = None,
+) -> HTMLResponse:
+  if error:
+    print(f"[GOOGLE OAUTH] callback kind=cancelled google_error={error}")
+    return oauth_result_response("cancelled")
   session_id = request.cookies.get(GOOGLE_SESSION_COOKIE)
   store = get_google_session_store()
-  if not session_id or not store.consume_oauth_attempt(session_id, state):
-    raise HTTPException(status_code=400, detail="Invalid OAuth state")
+  if not code or not state or not session_id or not store.consume_oauth_attempt(session_id, state):
+    print(f"[GOOGLE OAUTH] callback kind=expired code_present={bool(code)} session_cookie_present={bool(session_id)}")
+    return oauth_result_response("expired")
   response = await get_http_client().post(
     "https://oauth2.googleapis.com/token",
     data={
@@ -539,14 +557,23 @@ async def google_oauth_callback(request: Request, code: str, state: str) -> str:
   tokens = response.json()
   refresh_token = tokens.get("refresh_token")
   if not refresh_token:
-    raise HTTPException(status_code=400, detail="Google did not return a refresh token")
+    print("[GOOGLE OAUTH] callback kind=norefresh")
+    return oauth_result_response("norefresh")
   store.save_refresh_token(session_id, refresh_token)
   email = verified_email_from_id_token(tokens.get("id_token"))
   if email:
     store.save_email(session_id, email)
   print(f"[GOOGLE OAUTH] connected email_captured={email is not None}")
   clear_access_token(session_id)
-  return "Google Docs connected. You can close this window."
+  return oauth_result_response("success", email)
+
+
+@app.get("/api/google-docs/session")
+async def google_session(request: Request) -> dict[str, bool]:
+  session_id = request.cookies.get(GOOGLE_SESSION_COOKIE)
+  connected = bool(session_id) and get_google_session_store().get_refresh_token(session_id) is not None
+  print(f"[GOOGLE SESSION] connected={connected}")
+  return {"connected": connected}
 
 
 async def fetch_google_document(

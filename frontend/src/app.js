@@ -78,6 +78,7 @@ import {
   resolveTableConflictHtml,
 } from "./tableDaff.js";
 import { escapeHtml } from "./htmlEscape.js";
+import { openSyncDialog } from "./syncDialog.js";
 import {
   UNFILED_FILTER,
   assignDraft,
@@ -4794,23 +4795,21 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
   }
 
   async function syncCurrentBranch() {
+    if (!activeDraftId || gitBusy) return;
     const target = await store.getBranchSync(activeDraftId, currentBranchName);
-    const currentLink = target?.documentId
-      ? `https://docs.google.com/document/d/${target.documentId}/edit`
-      : "";
-    const link = window.prompt('Paste Google Docs link for this branch, or type "new" to create one:', currentLink);
-    if (link == null) return;
-    if (!link.trim()) {
-      await store.setBranchSync(activeDraftId, currentBranchName, null);
-      replaceGoogleDocsSync(null);
-      setStatus("google docs sync disabled for this branch");
-      return;
-    }
-    if (link.trim().toLowerCase() === "new") {
-      await syncNewGoogleDocument(target?.documentId);
-      return;
-    }
-    await syncGoogleDocumentFromLink(link);
+    const choice = await openSyncDialog({ linkedDocumentId: target?.documentId ?? null });
+    if (!choice) return;
+    await runGit(async () => {
+      if (choice.kind === "stop") {
+        await store.setBranchSync(activeDraftId, currentBranchName, null);
+        replaceGoogleDocsSync(null);
+        setStatus("google docs sync disabled for this branch");
+      } else if (choice.kind === "new") {
+        await syncNewGoogleDocument(target?.documentId);
+      } else {
+        await syncGoogleDocumentFromLink(choice.link);
+      }
+    });
   }
 
   async function exportDraft(formatId = CONFIG.export.defaultFormat) {
@@ -5208,7 +5207,10 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     } else if (action === "merge") {
       runGit(() => mergeIntoCurrent(actionEl.dataset.branch));
     } else if (action === "sync") {
-      runGit(syncCurrentBranch);
+      syncCurrentBranch().catch((err) => {
+        console.error(err);
+        setStatus(String(err.message || err), "danger");
+      });
     } else if (action === "delete") {
       runGit(() => deleteBranchNamed(actionEl.dataset.branch));
     } else if (action === "dirty") {

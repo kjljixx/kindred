@@ -178,7 +178,92 @@ def test_oauth_callback_rejects_another_browsers_state(tmp_path, monkeypatch):
   )
 
   assert response.status_code == 400
-  assert response.json()["detail"] == "Invalid OAuth state"
+  assert "Sign-in link expired" in response.text
+
+
+def test_oauth_callback_shows_cancelled_page_when_google_reports_an_error(tmp_path, monkeypatch):
+  store = GoogleSessionStore(tmp_path / "sessions.sqlite3", Fernet.generate_key())
+  monkeypatch.setattr(server, "_google_session_store", store)
+
+  response = TestClient(server.app).get(
+    "/api/google-docs/oauth/callback", params={"error": "access_denied"}
+  )
+
+  assert response.status_code == 400
+  assert "Sign-in cancelled" in response.text
+  assert "Try again" in response.text
+
+
+def test_oauth_callback_shows_expired_page_without_code_or_state(tmp_path, monkeypatch):
+  store = GoogleSessionStore(tmp_path / "sessions.sqlite3", Fernet.generate_key())
+  monkeypatch.setattr(server, "_google_session_store", store)
+
+  response = TestClient(server.app).get("/api/google-docs/oauth/callback")
+
+  assert response.status_code == 400
+  assert "Sign-in link expired" in response.text
+
+
+def test_oauth_callback_shows_norefresh_page_and_saves_nothing(tmp_path, monkeypatch):
+  store = GoogleSessionStore(tmp_path / "sessions.sqlite3", Fernet.generate_key())
+
+  class NoRefreshClient:
+    async def post(self, _url: str, *, data: dict[str, str]) -> FakeGoogleResponse:
+      return FakeGoogleResponse({"access_token": "access"})
+
+  monkeypatch.setattr(server, "_google_session_store", store)
+  monkeypatch.setattr(server, "get_http_client", lambda: NoRefreshClient())
+  monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "client")
+  monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "secret")
+
+  client = TestClient(server.app)
+  start = client.get("/api/google-docs/oauth/start", follow_redirects=False)
+  response = client.get(
+    "/api/google-docs/oauth/callback", params={"code": "alice", "state": oauth_state(start)}
+  )
+
+  assert response.status_code == 400
+  assert "Google sent no refresh token" in response.text
+  assert store.get_refresh_token(client.cookies[server.GOOGLE_SESSION_COOKIE]) is None
+
+
+def test_oauth_callback_success_page_names_the_connected_email_and_notifies_the_app(
+  tmp_path, monkeypatch
+):
+  store = GoogleSessionStore(tmp_path / "sessions.sqlite3", Fernet.generate_key())
+  monkeypatch.setattr(server, "_google_session_store", store)
+  monkeypatch.setattr(server, "get_http_client", lambda: FakeOAuthClient())
+  monkeypatch.setattr(server, "verified_email_from_id_token", lambda _token: "a<b>@example.com")
+  monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "client")
+  monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "secret")
+
+  client = TestClient(server.app)
+  start = client.get("/api/google-docs/oauth/start", follow_redirects=False)
+  response = client.get(
+    "/api/google-docs/oauth/callback", params={"code": "alice", "state": oauth_state(start)}
+  )
+
+  assert response.status_code == 200
+  assert "Google Docs connected" in response.text
+  assert "a&lt;b&gt;@example.com" in response.text
+  assert "kindred-google-docs" in response.text
+
+
+def test_google_session_reports_whether_this_browser_is_connected(tmp_path, monkeypatch):
+  store = GoogleSessionStore(tmp_path / "sessions.sqlite3", Fernet.generate_key())
+  monkeypatch.setattr(server, "_google_session_store", store)
+  monkeypatch.setattr(server, "get_http_client", lambda: FakeOAuthClient())
+  monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "client")
+  monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "secret")
+
+  client = TestClient(server.app)
+  assert client.get("/api/google-docs/session").json() == {"connected": False}
+
+  start = client.get("/api/google-docs/oauth/start", follow_redirects=False)
+  assert client.get("/api/google-docs/session").json() == {"connected": False}
+
+  client.get("/api/google-docs/oauth/callback", params={"code": "alice", "state": oauth_state(start)})
+  assert client.get("/api/google-docs/session").json() == {"connected": True}
 
 
 def test_google_api_requires_this_browsers_authorization(tmp_path, monkeypatch):
