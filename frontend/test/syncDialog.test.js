@@ -49,7 +49,7 @@ const flush = () => vi.advanceTimersByTimeAsync(0);
 const click = (dialog, action) => dialog.querySelector(`[data-action="${action}"]`).click();
 
 function typeInto(dialog, value) {
-  const input = dialog.querySelector(".sync-dialog-input");
+  const input = dialog.querySelector(".dialog-input");
   input.value = value;
   input.dispatchEvent(new Event("input"));
 }
@@ -122,7 +122,7 @@ describe("openSyncDialog", () => {
     const result = openSyncDialog({ linkedDocumentId: DOCUMENT_ID });
     await flush();
 
-    expect(dialog.querySelector(".sync-dialog-input").value).toBe(LINK);
+    expect(dialog.querySelector(".dialog-input").value).toBe(LINK);
     expect(dialog.querySelector(".sync-dialog-doc a").textContent).toBe("Q3 review");
     expect(dialog.querySelector('[data-action="primary"]').textContent).toBe("Done");
     expect(dialog.querySelector('[data-action="stop"]')).not.toBeNull();
@@ -145,10 +145,10 @@ describe("openSyncDialog", () => {
 
     expect(dialog.textContent).toContain("Please approve Google Account access in order to sync to Google Docs");
     expect(window.open).toHaveBeenCalledWith("/api/google-docs/oauth/start", "google-docs-oauth", "popup,width=560,height=720");
-    expect(dialog.querySelector(".sync-dialog-input")).toBeNull();
+    expect(dialog.querySelector(".dialog-input")).toBeNull();
 
     channels[0].onmessage({ data: { type: "connected" } });
-    expect(dialog.querySelector(".sync-dialog-input")).not.toBeNull();
+    expect(dialog.querySelector(".dialog-input")).not.toBeNull();
     expect(popup.close).toHaveBeenCalled();
 
     click(dialog, "primary");
@@ -164,7 +164,7 @@ describe("openSyncDialog", () => {
     popup.closed = true;
     await vi.advanceTimersByTimeAsync(1000);
 
-    expect(dialog.querySelector(".sync-dialog-input")).not.toBeNull();
+    expect(dialog.querySelector(".dialog-input")).not.toBeNull();
     click(dialog, "cancel");
     expect(await result).toBeNull();
   });

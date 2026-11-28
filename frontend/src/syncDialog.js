@@ -1,4 +1,5 @@
 import { debugEvent } from "./debug.js";
+import { dialogHtml } from "./dialogHtml.js";
 import { googleDocumentIdFromUrl } from "./gdocsSync.js";
 import { escapeHtml } from "./htmlEscape.js";
 import { describeLinkBox, dialogChoice, googleDocumentUrl } from "./syncDialogModel.js";
@@ -21,10 +22,6 @@ async function fetchDocumentTitle(documentId, signal) {
   const response = await fetch(`/api/google-docs/title?documentId=${encodeURIComponent(documentId)}`, { signal });
   if (!response.ok) return null;
   return (await response.json()).title || "Untitled";
-}
-
-function dialogHtml(content) {
-  return `<div class="sync-dialog-body"><h2 class="sync-dialog-title">Sync</h2>${content}</div>`;
 }
 
 /**
@@ -94,9 +91,9 @@ export function openSyncDialog({ linkedDocumentId = null } = {}) {
 
     function showWaiting() {
       view = "waiting";
-      dialog.innerHTML = dialogHtml(`
-        <p class="sync-dialog-text">Please approve Google Account access in order to sync to Google Docs</p>
-        <div class="sync-dialog-foot">
+      dialog.innerHTML = dialogHtml("Sync", `
+        <p class="dialog-text">Please approve Google Account access in order to sync to Google Docs</p>
+        <div class="dialog-foot">
           <button type="button" class="btn btn-tertiary" data-action="cancel">Cancel</button>
           <button type="button" class="btn btn-secondary" data-action="reopen">Reopen window</button>
         </div>`);
@@ -117,17 +114,17 @@ export function openSyncDialog({ linkedDocumentId = null } = {}) {
       popup?.close();
       popup = null;
       view = "pick";
-      dialog.innerHTML = dialogHtml(`
+      dialog.innerHTML = dialogHtml("Sync", `
         <p class="sync-dialog-doc"></p>
-        <input class="sync-dialog-input" type="text" placeholder="Paste a Google Docs link" autocomplete="off"
+        <input class="dialog-input" type="text" placeholder="Paste a Google Docs link" autocomplete="off"
           spellcheck="false" aria-label="Google Docs link"
           value="${escapeHtml(linkedDocumentId ? googleDocumentUrl(linkedDocumentId) : "")}">
-        <div class="sync-dialog-foot">
+        <div class="dialog-foot">
           ${linkedDocumentId ? '<button type="button" class="btn btn-tertiary sync-dialog-stop" data-action="stop">Stop syncing</button>' : ""}
           <button type="button" class="btn btn-tertiary" data-action="cancel">Cancel</button>
           <button type="button" class="btn btn-primary" data-action="primary"></button>
         </div>`);
-      input = dialog.querySelector(".sync-dialog-input");
+      input = dialog.querySelector(".dialog-input");
       input.addEventListener("input", () => scheduleLookup(), { signal: listeners.signal });
       input.addEventListener("keydown", (event) => {
         if (event.key === "Enter") submit();
@@ -203,7 +200,7 @@ export function openSyncDialog({ linkedDocumentId = null } = {}) {
     }, { signal: listeners.signal });
     dialog.addEventListener("close", () => finish(null), { signal: listeners.signal });
 
-    dialog.innerHTML = dialogHtml("");
+    dialog.innerHTML = dialogHtml("Sync", "");
     dialog.showModal();
     fetchConnected().then((connected) => {
       if (settled) return;

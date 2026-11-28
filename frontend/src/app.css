@@ -3395,7 +3395,7 @@ button.pane-title {
   display: none;
 }
 
-.sync-dialog {
+.dialog {
   width: min(30rem, calc(100vw - 2 * var(--space-6)));
   max-height: calc(80vh - 2rem);
   margin: 20vh auto auto;
@@ -3407,22 +3407,22 @@ button.pane-title {
   box-shadow: 0 var(--space-2) var(--space-7) hsl(240 10% 4% / 0.9);
 }
 
-.sync-dialog:focus {
+.dialog:focus {
   outline: none;
 }
 
-.sync-dialog::backdrop {
+.dialog::backdrop {
   background: hsl(240 10% 4% / 0.6);
 }
 
-.sync-dialog-body {
+.dialog-body {
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
   padding: var(--space-6);
 }
 
-.sync-dialog-title {
+.dialog-title {
   margin: 0;
   color: var(--color-text-bright);
   font-size: var(--font-size-3);
@@ -3430,10 +3430,37 @@ button.pane-title {
   line-height: var(--line-height-2);
 }
 
-.sync-dialog-text {
+.dialog-text {
   margin: 0;
   color: var(--color-text);
   font-size: var(--font-size-2);
+}
+
+.dialog-input {
+  width: 100%;
+  padding: var(--space-4) var(--space-5);
+  border: none;
+  border-radius: var(--radius-2);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--font-size-2);
+  outline: none;
+}
+
+.dialog-input::placeholder {
+  color: var(--color-text-subtle);
+}
+
+.dialog-input:focus {
+  background: var(--color-bg-deep);
+}
+
+.dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-4);
 }
 
 .sync-dialog-doc {
@@ -3456,33 +3483,6 @@ button.pane-title {
 
 .sync-dialog-doc a:focus-visible {
   outline: none;
-}
-
-.sync-dialog-input {
-  width: 100%;
-  padding: var(--space-4) var(--space-5);
-  border: none;
-  border-radius: var(--radius-2);
-  background: var(--color-bg);
-  color: var(--color-text);
-  font: inherit;
-  font-size: var(--font-size-2);
-  outline: none;
-}
-
-.sync-dialog-input::placeholder {
-  color: var(--color-text-subtle);
-}
-
-.sync-dialog-input:focus {
-  background: var(--color-bg-deep);
-}
-
-.sync-dialog-foot {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-4);
 }
 
 .sync-dialog-stop {
