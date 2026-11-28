@@ -3451,12 +3451,10 @@ button.pane-title {
 .sync-dialog-doc a {
   color: var(--color-accent-soft);
   font-weight: var(--font-weight-3);
-  text-decoration: none;
+  text-decoration: underline;
 }
 
-.sync-dialog-doc a:hover,
 .sync-dialog-doc a:focus-visible {
-  text-decoration: underline;
   outline: none;
 }
 
