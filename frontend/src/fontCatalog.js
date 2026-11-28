@@ -1,4 +1,5 @@
 import googleFontsLatin from "./googleFontsLatin.json";
+import { overlayScroll } from "./scrollbars.js";
 
 export const DEFAULT_FONT_NAME = "Noto Sans";
 export const DEFAULT_FONT_FAMILY = `'${DEFAULT_FONT_NAME}', sans-serif`;
@@ -128,7 +129,7 @@ export function mountFontFamilyPicker(selectEl) {
   trigger.appendChild(label);
 
   const panel = document.createElement("div");
-  panel.className = "font-family-panel";
+  panel.className = "menu menu-list font-family-panel";
   panel.dataset.fontFamilyPanel = "";
   panel.hidden = true;
   panel.setAttribute("role", "listbox");
@@ -138,16 +139,27 @@ export function mountFontFamilyPicker(selectEl) {
   topEl.className = "font-family-top";
   topEl.setAttribute("role", "group");
   topEl.setAttribute("aria-label", "Popular fonts");
+  const topViewport = document.createElement("div");
+  topViewport.className = "menu-viewport";
   for (const name of top) {
-    topEl.appendChild(makeOptionButton(name, { selected: name === DEFAULT_FONT_NAME }));
+    topViewport.appendChild(makeOptionButton(name, { selected: name === DEFAULT_FONT_NAME }));
   }
+  topEl.appendChild(topViewport);
 
   const scrollEl = document.createElement("div");
   scrollEl.className = "font-family-scroll";
   scrollEl.setAttribute("role", "group");
   scrollEl.setAttribute("aria-label", "All Google Fonts");
+  const scrollViewport = document.createElement("div");
+  scrollViewport.className = "menu-viewport";
+  scrollEl.appendChild(scrollViewport);
+
+  const divider = document.createElement("div");
+  divider.className = "menu-divider";
+  divider.setAttribute("aria-hidden", "true");
 
   panel.appendChild(topEl);
+  panel.appendChild(divider);
   panel.appendChild(scrollEl);
 
   selectEl.classList.add("font-family-select-hidden");
@@ -159,6 +171,8 @@ export function mountFontFamilyPicker(selectEl) {
   picker.appendChild(trigger);
   picker.appendChild(panel);
   picker.appendChild(selectEl);
+
+  const scrollbars = [overlayScroll(topEl, topViewport), overlayScroll(scrollEl, scrollViewport)];
 
   const syncLabel = (name) => {
     label.textContent = name || DEFAULT_FONT_NAME;
@@ -178,7 +192,7 @@ export function mountFontFamilyPicker(selectEl) {
     for (const name of rest) {
       frag.appendChild(makeOptionButton(name));
     }
-    scrollEl.appendChild(frag);
+    scrollViewport.appendChild(frag);
     const current = fontNameFromCssValue(selectEl.value) || DEFAULT_FONT_NAME;
     syncLabel(current);
   };
@@ -262,6 +276,7 @@ export function mountFontFamilyPicker(selectEl) {
       panel.removeEventListener("click", onPanelClick);
       document.removeEventListener("pointerdown", onDocPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      scrollbars.forEach((instance) => instance?.destroy());
     },
   };
 }

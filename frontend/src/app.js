@@ -1,4 +1,4 @@
-import { initScrollbars } from "./scrollbars.js";
+import { initScrollbars, overlayScroll } from "./scrollbars.js";
 import {
   createKindredEditor,
   bindToolbar,
@@ -1015,7 +1015,8 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
           active === toolbarEl.querySelector("[data-font-family]") ||
           active === toolbarEl.querySelector("[data-font-family-trigger]") ||
           active === toolbarEl.querySelector("[data-color-input]") ||
-          active?.closest?.("[data-font-family-panel]"))
+          active?.closest?.("[data-font-family-panel]") ||
+          active?.closest?.("[data-font-size-panel]"))
       ) {
         return;
       }
@@ -2285,15 +2286,18 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
     const radio = (label, target, extraClass = "") =>
       `<button type="button" role="menuitemradio" class="move-menu-item ${extraClass}" aria-checked="${target === currentFolderId}" data-target="${escapeHtml(target)}">${escapeHtml(label)}</button>`;
     const el = document.createElement("div");
-    el.className = "export-menu move-menu";
+    el.className = "menu move-menu";
     el.setAttribute("role", "menu");
     el.setAttribute("aria-label", "Move draft to");
     el.innerHTML =
+      `<div class="menu-viewport">` +
       (folderState.folders.length
         ? folderState.folders.map((folder) => radio(folder.name, folder.id)).join("")
         : `<button type="button" role="menuitem" class="move-menu-item" disabled>No folders yet</button>`) +
-      radio("Unfiled", "", "folder-special");
+      radio("Unfiled", "", "folder-special") +
+      `</div>`;
     document.body.append(el);
+    const scrollbar = overlayScroll(el, el.firstElementChild);
 
     const margin = 8;
     const overlap = 12;
@@ -2321,6 +2325,7 @@ import { suggestFolderWithJev } from "./jevFolderSuggester.js";
         document.removeEventListener("pointerdown", onPointerDown, true);
         window.removeEventListener("scroll", onScroll, true);
         window.removeEventListener("resize", onResize);
+        scrollbar?.destroy();
       },
     };
 

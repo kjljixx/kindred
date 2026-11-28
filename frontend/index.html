@@ -51,14 +51,14 @@
                     stroke-linecap="round" stroke-linejoin="round" d="M 2.5 4.5 L 6 8 L 9.5 4.5" />
                 </svg>
               </button>
-              <div id="export-menu" class="export-menu" role="menu" hidden></div>
+              <div id="export-menu" class="menu" role="menu" hidden></div>
             </div>
             <div id="transfer-controls" class="transfer-controls" hidden>
               <button type="button" id="transfer-menu-btn" class="btn btn-tertiary" aria-haspopup="menu"
                 aria-expanded="false" aria-controls="transfer-menu" aria-label="Import or export"
                 title="Import or export"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 640"
                   aria-hidden="true"><!--!Font Awesome Free v7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free Copyright 2026 Fonticons, Inc.--><path d="M470.6 566.6L566.6 470.6C575.8 461.4 578.5 447.7 573.5 435.7C568.5 423.7 556.9 416 544 416L480 416L480 96C480 78.3 465.7 64 448 64C430.3 64 416 78.3 416 96L416 416L352 416C339.1 416 327.4 423.8 322.4 435.8C317.4 447.8 320.2 461.5 329.3 470.7L425.3 566.7C437.8 579.2 458.1 579.2 470.6 566.7zM214.6 73.4C202.1 60.9 181.8 60.9 169.3 73.4L73.3 169.4C64.1 178.6 61.4 192.3 66.4 204.3C71.4 216.3 83.1 224 96 224L160 224L160 544C160 561.7 174.3 576 192 576C209.7 576 224 561.7 224 544L224 224L288 224C300.9 224 312.6 216.2 317.6 204.2C322.6 192.2 319.8 178.5 310.7 169.3L214.7 73.3z"/></svg></button>
-              <div id="transfer-menu" class="export-menu" role="menu" hidden>
+              <div id="transfer-menu" class="menu" role="menu" hidden>
                 <button type="button" role="menuitem" data-transfer-action="import">Import</button>
                 <div class="transfer-export-row" role="none">
                   <button type="button" role="menuitem" data-transfer-action="export">Export</button>
@@ -68,7 +68,7 @@
                       width="10" height="10" aria-hidden="true"><path fill="none" stroke="currentColor"
                         stroke-width="3" stroke-linecap="round" stroke-linejoin="round"
                         d="M 2.5 4.5 L 6 8 L 9.5 4.5" /></svg></button>
-                  <div id="transfer-export-formats" class="export-menu" role="menu"
+                  <div id="transfer-export-formats" class="menu" role="menu"
                     aria-label="Export formats" hidden></div>
                 </div>
               </div>
@@ -170,7 +170,7 @@
                     d="M384 128C384 145.7 369.7 160 352 160L128 160C110.3 160 96 145.7 96 128C96 110.3 110.3 96 128 96L352 96C369.7 96 384 110.3 384 128zM384 384C384 401.7 369.7 416 352 416L128 416C110.3 416 96 401.7 96 384C96 366.3 110.3 352 128 352L352 352C369.7 352 384 366.3 384 384zM96 256C96 238.3 110.3 224 128 224L512 224C529.7 224 544 238.3 544 256C544 273.7 529.7 288 512 288L128 288C110.3 288 96 273.7 96 256zM544 512C544 529.7 529.7 544 512 544L128 544C110.3 544 96 529.7 96 512C96 494.3 110.3 480 128 480L512 480C529.7 480 544 494.3 544 512z" />
                 </svg>
               </button>
-              <div class="align-menu" data-align-menu hidden>
+              <div class="menu align-menu" data-align-menu hidden>
                 <button type="button" data-cmd="alignLeft" title="Align left" aria-label="Align left"><svg
                     xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 640">
                     <path
@@ -276,7 +276,7 @@
             <div id="git-commit-list" class="git-commit-list" role="list"></div>
           </section>
         </div>
-        <div id="draft-folder-menu" class="export-menu folder-picker-menu" role="menu" aria-label="Show drafts from"></div>
+        <div id="draft-folder-menu" class="menu folder-picker-menu" role="menu" aria-label="Show drafts from"></div>
         <div id="draft-list" class="draft-list" role="list"></div>
       </section>
     </div>

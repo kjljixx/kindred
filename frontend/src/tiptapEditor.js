@@ -22,6 +22,7 @@ import {
   loadGoogleFont,
   mountFontFamilyPicker,
 } from "./fontCatalog.js";
+import { mountFontSizePicker } from "./fontSizePicker.js";
 import { SelectionUnits } from "./selectionUnits.js";
 import { diffTable, parseTableConflicts, resolveAllTableConflicts } from "./tableDaff.js";
 import { parseListConflicts, resolveAllListConflicts } from "./listAlign.js";
@@ -3207,6 +3208,15 @@ export function bindToolbar(editor, toolbarEl, { onStateChange } = {}) {
   const highlightBtn = toolbarEl.querySelector("[data-highlight-btn]");
   const highlightSwatch = toolbarEl.querySelector(".tb-highlight-swatch");
   const fontSizeInput = toolbarEl.querySelector("[data-font-size]");
+  const fontSizePicker = fontSizeInput
+    ? mountFontSizePicker(fontSizeInput, {
+        onPick: () => {
+          editor.commands.focus();
+          clearStashedSelection();
+        },
+      })
+    : null;
+  const fontSizePanel = toolbarEl.querySelector("[data-font-size-panel]");
   const fontFamilySelect = toolbarEl.querySelector("[data-font-family]");
   const fontFamilyPicker = fontFamilySelect
     ? mountFontFamilyPicker(fontFamilySelect)
@@ -3339,6 +3349,7 @@ export function bindToolbar(editor, toolbarEl, { onStateChange } = {}) {
     if (el && fontFamilyTrigger && (el === fontFamilyTrigger || fontFamilyPanel?.contains(el))) {
       return true;
     }
+    if (el && fontSizePanel?.contains(el)) return true;
     if (el && alignTrigger && (el === alignTrigger || alignMenu?.contains(el))) {
       return true;
     }
@@ -3679,6 +3690,7 @@ export function bindToolbar(editor, toolbarEl, { onStateChange } = {}) {
   fontSizeInput?.addEventListener("change", onFontSizeChange);
   fontSizeInput?.addEventListener("keydown", onFontSizeKeydown);
   fontSizeInput?.addEventListener("blur", scheduleClearIfNoKeepTarget);
+  fontSizePanel?.addEventListener("mousedown", stashSelection);
   fontFamilySelect?.addEventListener("mousedown", stashSelection);
   fontFamilySelect?.addEventListener("focus", stashSelection);
   fontFamilySelect?.addEventListener("blur", scheduleClearIfNoKeepTarget);
@@ -3755,6 +3767,8 @@ export function bindToolbar(editor, toolbarEl, { onStateChange } = {}) {
       fontSizeInput?.removeEventListener("change", onFontSizeChange);
       fontSizeInput?.removeEventListener("keydown", onFontSizeKeydown);
       fontSizeInput?.removeEventListener("blur", scheduleClearIfNoKeepTarget);
+      fontSizePanel?.removeEventListener("mousedown", stashSelection);
+      fontSizePicker?.destroy();
       fontFamilySelect?.removeEventListener("mousedown", stashSelection);
       fontFamilySelect?.removeEventListener("focus", stashSelection);
       fontFamilySelect?.removeEventListener("blur", scheduleClearIfNoKeepTarget);

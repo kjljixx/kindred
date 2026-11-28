@@ -553,17 +553,16 @@ button.pane-title {
   background: var(--color-accent-soft);
 }
 
-.export-menu.folder-picker-menu .folder-edit-btn {
+.menu.folder-picker-menu .folder-edit-btn {
   margin-top: var(--space-4);
   color: var(--btn-tertiary-fg);
   font-size: var(--btn-tertiary-font-size);
   font-weight: var(--btn-tertiary-font-weight);
 }
 
-.export-menu.folder-picker-menu .folder-edit-btn:hover,
-.export-menu.folder-picker-menu .folder-edit-btn:focus-visible {
-  background: transparent;
-  color: var(--btn-tertiary-fg-hover);
+.menu.folder-picker-menu .folder-edit-btn:hover,
+.menu.folder-picker-menu .folder-edit-btn:focus-visible {
+  color: var(--color-accent-soft);
 }
 
 .chat-thread-empty {
@@ -748,7 +747,7 @@ button.pane-title {
   display: flex;
 }
 
-.export-menu.folder-picker-menu {
+.menu.folder-picker-menu {
   position: static;
   z-index: auto;
   min-width: 0;
@@ -758,64 +757,28 @@ button.pane-title {
   box-shadow: none;
 }
 
-.export-menu.folder-picker-menu button {
+.menu.folder-picker-menu button {
+  padding-right: calc(var(--space-5) + var(--space-7));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.export-menu.folder-picker-menu button[role="menuitemradio"] {
-  color: var(--btn-secondary-fg);
-}
-
-.export-menu.folder-picker-menu button.folder-special {
-  color: var(--color-text-muted);
-}
-
-.export-menu.folder-picker-menu button[role="menuitemradio"]:hover,
-.export-menu.folder-picker-menu button[role="menuitemradio"]:focus-visible {
-  color: var(--color-accent-soft);
-}
-
-.export-menu.folder-picker-menu button[role="menuitemradio"]:not([aria-checked="true"]):hover,
-.export-menu.folder-picker-menu button[role="menuitemradio"]:not([aria-checked="true"]):focus-visible {
-  background: transparent;
-}
-
-.export-menu.folder-picker-menu button[aria-checked="true"] {
-  background: var(--neutral-750);
-}
-
-.export-menu.move-menu {
+.menu.move-menu {
   position: fixed;
   right: auto;
   max-width: 18rem;
-  max-height: 60vh;
-  overflow-y: auto;
+}
+
+.menu.move-menu > .menu-viewport {
+  max-height: calc(60vh - 2 * var(--space-3));
 }
 
 .move-menu .move-menu-item {
+  padding-right: calc(var(--space-5) + var(--space-7));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.move-menu .move-menu-item.folder-special {
-  color: var(--color-text-muted);
-}
-
-.move-menu .move-menu-item:not(:disabled):hover,
-.move-menu .move-menu-item:not(:disabled):focus-visible {
-  color: var(--color-accent-soft);
-}
-
-.move-menu .move-menu-item[role="menuitemradio"]:not([aria-checked="true"]):hover,
-.move-menu .move-menu-item[role="menuitemradio"]:not([aria-checked="true"]):focus-visible {
-  background: transparent;
-}
-
-.move-menu .move-menu-item[aria-checked="true"] {
-  background: var(--neutral-750);
 }
 
 .tabs {
@@ -896,7 +859,7 @@ button.pane-title {
   border-bottom-right-radius: var(--btn-radius);
 }
 
-.export-menu {
+.menu {
   position: absolute;
   top: calc(100% + var(--space-2));
   right: 0;
@@ -909,11 +872,11 @@ button.pane-title {
   overflow: hidden;
 }
 
-.export-menu[hidden] {
+.menu[hidden] {
   display: none !important;
 }
 
-.export-menu button {
+.menu button {
   display: block;
   width: 100%;
   padding: var(--space-3) var(--space-5);
@@ -928,15 +891,39 @@ button.pane-title {
   cursor: pointer;
 }
 
-.export-menu button:hover,
-.export-menu button:focus-visible {
-  background: var(--btn-secondary-bg);
+.menu button.folder-special {
+  color: var(--color-text-muted);
+}
+
+.menu button:hover,
+.menu button:focus-visible {
+  background: var(--neutral-750);
+  color: var(--color-accent-soft);
   outline: none;
 }
 
-.export-menu button:disabled {
+.menu button[aria-checked="true"],
+.menu button[aria-selected="true"] {
+  background: var(--neutral-700);
+}
+
+.menu button:disabled {
   opacity: var(--opacity-2);
   cursor: default;
+}
+
+.menu-viewport {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.menu-divider {
+  flex: none;
+  height: var(--space-1);
+  margin: var(--space-3) var(--space-4);
+  border-radius: var(--radius-2);
+  background: var(--neutral-700);
 }
 
 .transfer-controls {
@@ -1247,6 +1234,7 @@ button.pane-title {
   width: 2.75rem;
   max-width: 2.75rem;
   text-align: center;
+  font-variant-numeric: tabular-nums;
   cursor: text;
   -moz-appearance: textfield;
   appearance: textfield;
@@ -1315,69 +1303,86 @@ button.pane-title {
   white-space: nowrap;
 }
 
-.editor-toolbar .font-family-panel {
+.editor-toolbar .menu-list {
   position: absolute;
-  top: calc(100% + var(--space-2));
   left: 0;
+  right: auto;
   z-index: 40;
+}
+
+.editor-toolbar .menu-list button {
+  display: block;
+  height: auto;
+  min-width: 0;
+  padding: var(--space-3) var(--space-5);
+  border: 0;
+  border-radius: var(--radius-1);
+  color: var(--btn-secondary-fg);
+  font-size: var(--btn-font-size);
+  font-weight: var(--font-weight-2);
+  line-height: var(--line-height-2);
+  text-align: left;
+}
+
+.editor-toolbar .menu-list button::before {
+  content: none;
+}
+
+.editor-toolbar .menu-list button:hover,
+.editor-toolbar .menu-list button:focus-visible,
+.editor-toolbar .menu-list button.is-highlighted {
+  background: var(--neutral-750);
+  color: var(--color-accent-soft);
+}
+
+.editor-toolbar .menu-list button[aria-selected="true"] {
+  background: var(--neutral-700);
+}
+
+.editor-toolbar .font-family-panel {
   display: flex;
   flex-direction: column;
   width: min(18rem, 70vw);
   height: min(22rem, 60vh);
   max-height: min(22rem, 60vh);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-2);
-  background: var(--color-bg);
-  box-shadow: 0 8px 24px hsl(240 10% 4% / 0.35);
-  overflow: hidden;
-}
-
-.editor-toolbar .font-family-panel[hidden] {
-  display: none;
+  padding: 0;
 }
 
 .editor-toolbar .font-family-top {
+  position: relative;
   flex: 3 1 0;
   min-height: 0;
-  overflow-y: auto;
-  padding: var(--space-2);
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-bg);
+  padding: var(--space-3) var(--space-3) var(--space-2);
 }
 
 .editor-toolbar .font-family-scroll {
+  position: relative;
   flex: 1 1 0;
   min-height: 0;
-  overflow-y: auto;
-  padding: var(--space-2);
-  overscroll-behavior: contain;
+  padding: var(--space-2) var(--space-3) var(--space-3);
 }
 
-.editor-toolbar .font-family-option {
-  display: block;
-  width: 100%;
-  height: auto;
-  min-width: 0;
-  min-height: 1.75rem;
-  padding: var(--space-2) var(--space-3);
-  border: 0;
-  border-radius: var(--radius-1);
-  background: transparent;
-  color: var(--color-text-body);
-  font: inherit;
-  font-size: var(--font-size-2);
-  text-align: left;
-  cursor: pointer;
-  line-height: var(--line-height-2);
+.editor-toolbar .font-size-picker {
+  position: relative;
+  display: inline-flex;
+  border-radius: var(--radius-2);
 }
 
-.editor-toolbar .font-family-option:hover {
-  background: var(--color-bg-raised);
+.editor-toolbar .font-size-menu {
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  min-width: 4rem;
 }
 
-.editor-toolbar .font-family-option.is-selected {
-  background: var(--color-border-strong);
-  color: var(--color-text);
+.editor-toolbar .font-size-menu > .menu-viewport {
+  max-height: calc(min(17rem, 60vh) - 2 * var(--space-3));
+}
+
+.editor-toolbar .font-size-menu button {
+  padding-right: var(--space-6);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .editor-toolbar .toolbar-color {
@@ -1552,21 +1557,15 @@ button.pane-title {
 }
 
 .align-menu {
-  position: absolute;
-  top: calc(100% + var(--space-2));
   left: 0;
-  z-index: 40;
+  right: auto;
   display: flex;
   gap: var(--space-1);
   padding: var(--space-1);
-  background: var(--color-bg-raised);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-2);
-  box-shadow: 0 var(--space-2) var(--space-7) hsl(240 10% 4% / 0.9);
 }
 
-.align-menu[hidden] {
-  display: none !important;
+.align-menu button {
+  width: auto;
 }
 
 .diff-ins {
@@ -3335,10 +3334,17 @@ button.pane-title {
   .editor-toolbar button:hover,
   .editor-toolbar .toolbar-select:hover,
   .editor-toolbar .toolbar-input:hover,
-  .editor-toolbar .font-family-option:hover,
   .editor-toolbar .toolbar-color:hover {
     background: transparent;
     color: var(--color-text-muted);
+  }
+
+  .editor-toolbar .menu-list button:hover {
+    color: var(--btn-secondary-fg);
+  }
+
+  .editor-toolbar .menu-list button:hover:not([aria-selected="true"]) {
+    background: transparent;
   }
 
   .editor-toolbar button.is-active:hover {
