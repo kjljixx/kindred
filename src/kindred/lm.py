@@ -34,6 +34,7 @@ DEFAULT_REASONING_EFFORT: dict[str, str] = {"effort": "medium", "summary": "auto
 RESPONSE_LOG_PATH = Path(
   os.getenv("KINDRED_RESPONSE_LOG", "kindred_responses.log")
 )
+ERROR_LOG_PATH = Path(os.getenv("KINDRED_ERROR_LOG", "kindred_errors.log"))
 
 
 def is_human_model(model: str) -> bool:
@@ -148,11 +149,16 @@ def _web_search_tool_type(model: str) -> str:
 
 
 def _responses_stream(kwargs: dict[str, Any]) -> Any:
-  """Open a streaming litellm.responses call; ChatGPT requires both stream=True and a list input."""
+  """Stream a litellm.responses call; ChatGPT requires both stream=True and a list input."""
   input_payload = kwargs["input"]
   if isinstance(input_payload, str):
     input_payload = [{"role": "user", "content": input_payload}]
-  return litellm.responses(**{**kwargs, "input": input_payload, "stream": True})
+  request = {**kwargs, "input": input_payload, "stream": True}
+  try:
+    yield from litellm.responses(**request)
+  except Exception as exc:
+    _log_request_failure(exc, request)
+    raise
 
 
 def _responses_streamed_final(kwargs: dict[str, Any]) -> Any:
@@ -223,14 +229,43 @@ def _log_full_response(
     "timing": timing,
     "response": _response_to_loggable(response),
   }
+  _append_jsonl(RESPONSE_LOG_PATH, record)
+
+
+def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
   line = json.dumps(record, default=str, ensure_ascii=False)
   try:
     with _RESPONSE_LOG_LOCK:
-      RESPONSE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-      with RESPONSE_LOG_PATH.open("a", encoding="utf-8") as fh:
+      path.parent.mkdir(parents=True, exist_ok=True)
+      with path.open("a", encoding="utf-8") as fh:
         fh.write(line + "\n")
   except Exception as exc:
-    print(f"kindred: failed to write {RESPONSE_LOG_PATH}: {exc}", file=sys.stderr)
+    print(f"kindred: failed to write {path}: {exc}", file=sys.stderr)
+
+
+def _log_request_failure(exc: Exception, kwargs: dict[str, Any]) -> None:
+  """Record a failed Responses call: error details plus the shape of the request that caused it."""
+  input_payload = kwargs.get("input")
+  record = {
+    "ts": datetime.now(timezone.utc).isoformat(),
+    "model": kwargs.get("model"),
+    "error_type": f"{type(exc).__module__}.{type(exc).__name__}",
+    "error": str(exc),
+    "status_code": getattr(exc, "status_code", None),
+    "llm_provider": getattr(exc, "llm_provider", None),
+    "request": {
+      "stream": kwargs.get("stream"),
+      "input_type": type(input_payload).__name__,
+      "input_items": len(input_payload) if isinstance(input_payload, list) else None,
+      "input_chars": len(json.dumps(input_payload, default=str)),
+      "instructions_chars": len(kwargs.get("instructions") or ""),
+      "tools": kwargs.get("tools"),
+      "reasoning": kwargs.get("reasoning"),
+      "keys": sorted(kwargs),
+    },
+  }
+  print(f"[LM ERROR] {json.dumps(record, default=str)}", file=sys.stderr)
+  _append_jsonl(ERROR_LOG_PATH, record)
 
 
 def _responses_output_text(response: Any) -> str:

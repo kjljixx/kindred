@@ -751,6 +751,10 @@ async def api_chat(request: Request, body: ChatRequest) -> StreamingResponse:
         "reasoning_summary": summary,
       })
     except Exception as exc:  # noqa: BLE001 — surface LM/runtime errors to UI
+      logger.exception(
+        "chat request failed: model=%s prior_messages=%d draft_chars=%d",
+        model, len(body.messages), len(body.draft_text),
+      )
       emit({"type": "error", "detail": str(exc)})
 
   async def generate():

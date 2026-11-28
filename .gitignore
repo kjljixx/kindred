@@ -19,4 +19,4 @@ src/kindred/static/dist/**/*.map
 run_kindred.bat
 tauri-app
 node_modules/
-tests
+testskindred_errors.log
